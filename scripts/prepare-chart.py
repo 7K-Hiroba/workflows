@@ -11,7 +11,7 @@ from pathlib import Path
 import yaml
 
 
-def prepare(chart: Path) -> None:
+def prepare(chart: Path, helm: str = "helm") -> None:
     chart_yaml = chart / "Chart.yaml"
     chart_lock = chart / "Chart.lock"
     if not chart.is_dir() or not chart_yaml.is_file():
@@ -27,7 +27,7 @@ def prepare(chart: Path) -> None:
     if not chart_lock.is_file():
         raise ValueError("chart dependencies require Chart.lock")
     metadata = {path: path.read_bytes() for path in (chart_yaml, chart_lock)}
-    subprocess.run(["helm", "dependency", "update", str(chart)], check=True)
+    subprocess.run([helm, "dependency", "update", str(chart)], check=True)
     if any(path.read_bytes() != original for path, original in metadata.items()):
         raise ValueError("locked chart metadata drift after dependency resolution")
 

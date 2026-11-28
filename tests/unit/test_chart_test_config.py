@@ -65,6 +65,29 @@ class ChartTestConfigTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(json.loads(result.stdout)["upgrade"], declaration["upgrade"])
 
+    def test_generation_declaration_is_normalized_and_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            declaration = self.make_lifecycle_repo(root)
+            previous = root / "tests/chart-lifecycle/example/previous-chart"
+            previous.mkdir()
+            (previous / "Chart.yaml").write_text("apiVersion: v2\nname: example\nversion: 0.0.9\n")
+            declaration["upgrade"]["generation"] = {
+                "previousSource": "tests/chart-lifecycle/example/previous-chart",
+                "provenance": "tests/chart-lifecycle/example/provenance.json",
+            }
+            path = root / "charts/example/ci/test.yaml"
+            path.write_text(yaml.safe_dump(declaration, sort_keys=False))
+            result = self.run_config(root, "charts/example")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["upgrade"], declaration["upgrade"])
+
+            declaration["upgrade"]["generation"]["previousSource"] = "../previous-chart"
+            path.write_text(yaml.safe_dump(declaration, sort_keys=False))
+            result = self.run_config(root, "charts/example")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("previousSource", result.stdout + result.stderr)
+
     def test_upgrade_rejects_unknown_fields_and_missing_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

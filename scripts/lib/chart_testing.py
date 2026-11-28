@@ -80,5 +80,15 @@ def load(root: Path, chart: str) -> dict[str, Any]:
         if Path(upgrade["assertions"]).suffix != ".sh" or not assertions.is_file() or not os.access(assertions, os.X_OK):
             raise ValueError("upgrade.assertions must be an existing executable consumer .sh file")
         lifecycle_lane(chart)
+        generation = upgrade.get("generation")
+        if generation is not None:
+            previous_source = _fixture_path(root, chart_dir, generation["previousSource"], "upgrade.generation.previousSource")
+            if not previous_source.is_dir() or not (previous_source / "Chart.yaml").is_file():
+                raise ValueError("upgrade.generation.previousSource must be an existing reviewed chart directory")
+            provenance = _fixture_path(root, chart_dir, generation["provenance"], "upgrade.generation.provenance")
+            if Path(generation["provenance"]).suffix != ".json":
+                raise ValueError("upgrade.generation.provenance must be a consumer-root-relative .json file")
+            if provenance == previous_source or previous_source in provenance.parents:
+                raise ValueError("upgrade.generation.provenance must be outside previousSource")
         result["upgrade"] = upgrade
     return result

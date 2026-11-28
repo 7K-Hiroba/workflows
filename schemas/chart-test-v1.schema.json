@@ -34,7 +34,16 @@
         "previousPackage": {"type": "string", "minLength": 1},
         "currentPackage": {"type": "string", "minLength": 1},
         "timeout": {"type": "string", "pattern": "^[1-9][0-9]*(s|m|h)$"},
-        "assertions": {"type": "string", "minLength": 1}
+        "assertions": {"type": "string", "minLength": 1},
+        "generation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["previousSource", "provenance"],
+          "properties": {
+            "previousSource": {"type": "string", "minLength": 1},
+            "provenance": {"type": "string", "minLength": 1}
+          }
+        }
       }
     }
   }

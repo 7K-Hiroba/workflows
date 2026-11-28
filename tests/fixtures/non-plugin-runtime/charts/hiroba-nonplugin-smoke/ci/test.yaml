@@ -9,3 +9,6 @@ upgrade:
   currentPackage: tests/chart-lifecycle/hiroba-nonplugin-smoke/current.tgz
   timeout: 5m
   assertions: tests/chart-lifecycle/hiroba-nonplugin-smoke/assert.sh
+  generation:
+    previousSource: tests/chart-lifecycle/hiroba-nonplugin-smoke/previous-chart
+    provenance: tests/chart-lifecycle/hiroba-nonplugin-smoke/provenance.json

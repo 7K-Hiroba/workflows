@@ -1,9 +1,10 @@
 {
   "generator": {
     "archiveCanonicalization": "sorted members, normalized tar metadata, zero gzip mtime",
-    "command": "PYTHON=<workflow-python> HELM=<checksum-verified-pinned-helm> ./generate.sh",
+    "command": "scripts/generate-chart-lifecycle.py --root <consumer> --chart <chart> --workflow-sha <immutable-R>",
     "helmArchiveSha256": "ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd",
     "helmVersion": "3.17.3",
+    "scope": "producer-test-fixture",
     "sourceFileMtimes": "unix-epoch"
   },
   "packages": [
@@ -18,7 +19,7 @@
       "chartVersion": "0.1.0",
       "file": "current.tgz",
       "phase": "upgrade",
-      "sha256": "sha256:e132b21d48d57234f49fff57f4807840d5b564029eaf132cb53385d882984592",
+      "sha256": "sha256:cefc809b9a5866686bf1438974534aa4410f54e51aa9f3fe8a3291b8c8243134",
       "source": "charts/hiroba-nonplugin-smoke"
     }
   ],

@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import os
+import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
@@ -110,3 +111,82 @@ def canonicalize_package(source: Path, destination: Path, *, check: bool = False
     if source.resolve() == destination.resolve():
         raise ValueError("canonical package input and output must differ")
     _write_if_changed(destination, _canonical_bytes(source), check=check)
+
+
+def chart_metadata(source: Path) -> dict[str, str]:
+    document = yaml.safe_load((source / "Chart.yaml").read_text(encoding="utf-8"))
+    if not isinstance(document, dict) or not document.get("name") or not document.get("version"):
+        raise ValueError(f"chart source has invalid name/version metadata: {source}")
+    result = {"name": str(document["name"]), "version": str(document["version"])}
+    for value in result.values():
+        if value in {".", ".."} or any(character in value for character in ("/", "\\", "\x00")):
+            raise ValueError(f"chart source has unsafe name/version metadata: {source}")
+    return result
+
+
+def _helm_environment(work: Path) -> dict[str, str]:
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key not in {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+    }
+    plugins = work / "helm-plugins"
+    plugins.mkdir(exist_ok=True)
+    environment["HELM_PLUGINS"] = str(plugins)
+    return environment
+
+
+def _run_helm(arguments: list[str], environment: dict[str, str]) -> str:
+    result = subprocess.run(arguments, text=True, capture_output=True, check=False, env=environment)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise ValueError(f"Helm command failed: {detail}")
+    return result.stdout
+
+
+def package_chart(
+    chart: Path,
+    output: Path,
+    helm: Path,
+    *,
+    version: str | None = None,
+    check: bool = False,
+) -> Path:
+    """Package prepared chart source and atomically emit only canonical bytes."""
+    chart = chart.resolve()
+    output = output.resolve()
+    if not chart.is_dir() or any(path.is_symlink() for path in chart.rglob("*")):
+        raise ValueError(f"chart source must be a directory without symlinks: {chart}")
+    if output.is_relative_to(chart):
+        raise ValueError("canonical chart output must be outside the packaged chart source")
+    metadata = chart_metadata(chart)
+    expected = {"name": metadata["name"], "version": str(version) if version is not None else metadata["version"]}
+    if expected["version"] in {".", ".."} or any(character in expected["version"] for character in ("/", "\\", "\x00")):
+        raise ValueError("chart package version override is unsafe")
+    with tempfile.TemporaryDirectory(prefix="hiroba-chart-package-") as temporary:
+        work = Path(temporary)
+        environment = _helm_environment(work)
+        raw_directory = work / "raw"
+        raw_directory.mkdir()
+        command = [str(helm), "package", str(chart), "--destination", str(raw_directory)]
+        if version is not None:
+            command.extend(["--version", expected["version"]])
+        _run_helm(command, environment)
+        raw = raw_directory / f"{expected['name']}-{expected['version']}.tgz"
+        if not raw.is_file():
+            raise ValueError(f"Helm did not create the expected chart package: {raw.name}")
+        content = _canonical_bytes(raw)
+        canonical = work / "canonical.tgz"
+        canonical.write_bytes(content)
+        packaged_document = yaml.safe_load(_run_helm(
+            [str(helm), "show", "chart", str(canonical)], environment,
+        ))
+        if not isinstance(packaged_document, dict):
+            raise ValueError("canonical chart package metadata is invalid")
+        packaged = {
+            "name": str(packaged_document.get("name", "")),
+            "version": str(packaged_document.get("version", "")),
+        }
+        if packaged != expected:
+            raise ValueError(f"canonical chart metadata differs from its reviewed source: {packaged} != {expected}")
+        _write_if_changed(output, content, check=check)
+    return output

@@ -4,13 +4,19 @@ import gzip
 import hashlib
 import io
 import os
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
+CLI = ROOT / "scripts/package-chart.py"
+REAL_HELM = shutil.which("helm") or "/opt/bin/helm"
 sys.path.insert(0, str(ROOT / "scripts"))
 from lib.chart_lifecycle import canonicalize_package  # noqa: E402
 
@@ -133,6 +139,135 @@ class ChartPackageTests(unittest.TestCase):
         self.raw_package(raw, member_type="symlink")
         with self.assertRaisesRegex(ValueError, "non-regular"):
             canonicalize_package(raw, self.root / "output.tgz")
+    def copy_chart(self, source: Path, destination: Path, *, reverse: bool, mode_offset: int = 0) -> None:
+        destination.mkdir(parents=True)
+        with os.scandir(source) as scanner:
+            entries = sorted(list(scanner), key=lambda entry: entry.name, reverse=reverse)
+        for entry in entries:
+            target = destination / entry.name
+            if entry.is_dir(follow_symlinks=False):
+                self.copy_chart(Path(entry.path), target, reverse=reverse, mode_offset=mode_offset)
+            elif entry.is_file(follow_symlinks=False):
+                shutil.copyfile(entry.path, target)
+                executable = bool(entry.stat(follow_symlinks=False).st_mode & 0o111)
+                target.chmod(0o755 if executable else 0o600 + mode_offset)
+                os.utime(target, (1000 + mode_offset, 1000 + mode_offset))
+            else:
+                self.fail(f"unexpected fixture member: {entry.path}")
+
+    def run_cli(self, chart: Path, output: Path, *, check: bool = False) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["HELM_PLUGINS"] = str(self.root / "helm-plugins")
+        command = [
+            sys.executable, str(CLI), "--chart", str(chart), "--output", str(output), "--helm", REAL_HELM,
+        ]
+        if check:
+            command.append("--check")
+        return subprocess.run(command, text=True, capture_output=True, check=False, env=env, timeout=30)
+
+    def assert_independent_packages(self, source: Path, label: str) -> bytes:
+        first_chart = self.root / f"{label}/first root with spaces/chart-copy"
+        second_chart = self.root / f"{label}/second-independent-long-temp-root/chart-copy"
+        self.copy_chart(source, first_chart, reverse=False)
+        self.copy_chart(source, second_chart, reverse=True, mode_offset=0o040)
+        first = self.root / f"{label}/first/canonical.tgz"
+        second = self.root / f"{label}/second/canonical.tgz"
+        first_result = self.run_cli(first_chart, first)
+        second_result = self.run_cli(second_chart, second)
+        self.assertEqual(first_result.returncode, 0, first_result.stdout + first_result.stderr)
+        self.assertEqual(second_result.returncode, 0, second_result.stdout + second_result.stderr)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        self.assertEqual(self.payload(first), self.payload(second))
+
+        source_metadata = yaml.safe_load((source / "Chart.yaml").read_text())
+        with tarfile.open(first, "r:gz") as archive:
+            packaged = yaml.safe_load(archive.extractfile(f"{source_metadata['name']}/Chart.yaml").read())
+        self.assertEqual(packaged["name"], source_metadata["name"])
+        self.assertEqual(str(packaged["version"]), str(source_metadata["version"]))
+
+        os.utime(first, (1_000_000, 1_000_000))
+        before = (first.read_bytes(), first.stat().st_ino, first.stat().st_mtime_ns)
+        repeated = self.run_cli(first_chart, first)
+        self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+        self.assertEqual((first.read_bytes(), first.stat().st_ino, first.stat().st_mtime_ns), before)
+        checked = self.run_cli(first_chart, first, check=True)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertEqual((first.read_bytes(), first.stat().st_ino, first.stat().st_mtime_ns), before)
+
+        first.write_bytes(b"stale")
+        stale_before = first.read_bytes()
+        stale = self.run_cli(first_chart, first, check=True)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertEqual(first.read_bytes(), stale_before)
+        regenerated = self.run_cli(first_chart, first)
+        self.assertEqual(regenerated.returncode, 0, regenerated.stdout + regenerated.stderr)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        return first.read_bytes()
+
+    def test_cli_packages_every_existing_chart_fixture_independently(self) -> None:
+        sources = [
+            ROOT / "scaffold/charts/workflows-scaffold",
+            ROOT / "tests/fixtures/non-plugin-runtime/charts/hiroba-nonplugin-smoke",
+            ROOT / "tests/fixtures/non-plugin-runtime/tests/chart-lifecycle/hiroba-nonplugin-smoke/previous-chart",
+        ]
+        for index, source in enumerate(sources):
+            with self.subTest(source=source):
+                self.assert_independent_packages(source, f"fixture-{index}")
+
+    def make_monitoring_shape(self, root: Path) -> Path:
+        chart = root / "monitoring"
+        dependencies = []
+        lock_dependencies = []
+        for index, name in enumerate(("mimir", "grafana", "loki", "alloy", "kube-state-metrics", "node-exporter")):
+            child = root / f"child-source/{name}"
+            (child / "templates").mkdir(parents=True)
+            (child / "Chart.yaml").write_text(f"apiVersion: v2\nname: {name}\nversion: 1.{index}.0\n")
+            (child / "values.yaml").write_text("{}\n")
+            (child / "templates/configmap.yaml").write_text(
+                f"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {name}\ndata:\n  child: {name}\n"
+            )
+            package_dir = root / "child-packages"
+            package_dir.mkdir(exist_ok=True)
+            env = os.environ.copy()
+            env["HELM_PLUGINS"] = str(self.root / "helm-plugins")
+            subprocess.run(
+                [REAL_HELM, "package", str(child), "--destination", str(package_dir)],
+                check=True, capture_output=True, env=env, timeout=30,
+            )
+            repository = "https://example.invalid/locked"
+            dependencies.append({"name": name, "version": f"1.{index}.0", "repository": repository})
+            lock_dependencies.append({"name": name, "version": f"1.{index}.0", "repository": repository})
+        (chart / "charts").mkdir(parents=True)
+        for package in sorted((root / "child-packages").glob("*.tgz")):
+            shutil.copyfile(package, chart / "charts" / package.name)
+        (chart / "Chart.yaml").write_text(yaml.safe_dump({
+            "apiVersion": "v2", "name": "monitoring", "version": "0.1.0", "dependencies": dependencies,
+        }, sort_keys=False))
+        (chart / "Chart.lock").write_text(yaml.safe_dump({
+            "dependencies": lock_dependencies, "digest": "sha256:locked",
+        }, sort_keys=False))
+        (chart / "values.yaml").write_text("components:\n  mimir: true\n")
+        (chart / "values.schema.json").write_text('{"type":"object"}\n')
+        (chart / "README.md").write_text("Monitoring-shaped locked dependency fixture\n")
+        for relative, content in {
+            "ci/kind-values.yaml": "{}\n",
+            "inari/observability.yaml": "schema: inari.observability.v1\n",
+            "templates/observability/dashboards.yaml": "apiVersion: v1\nkind: ConfigMap\n",
+            "templates/observability/rules.yaml": "apiVersion: monitoring.coreos.com/v1\nkind: PrometheusRule\n",
+            "templates/validation.yaml": "apiVersion: v1\nkind: ServiceAccount\n",
+        }.items():
+            path = chart / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        return chart
+
+    def test_cli_packages_monitoring_shape_with_identical_sha256(self) -> None:
+        source = self.make_monitoring_shape(self.root / "monitoring-source")
+        packaged = self.assert_independent_packages(source, "monitoring-shaped")
+        self.assertGreater(len(self.payload(self.root / "monitoring-shaped/first/canonical.tgz")), 20)
+        self.assertEqual(hashlib.sha256(packaged).hexdigest(), hashlib.sha256(
+            (self.root / "monitoring-shaped/second/canonical.tgz").read_bytes()
+        ).hexdigest())
 
 
 if __name__ == "__main__":

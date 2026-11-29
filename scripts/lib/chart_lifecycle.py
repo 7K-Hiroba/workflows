@@ -3,22 +3,20 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
-import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from lib.chart_package import canonicalize_package
 from lib.chart_testing import lifecycle_lane
 from lib.names import bounded_resource_name
 
@@ -43,38 +41,6 @@ def is_producer_fixture_root(root: Path) -> bool:
 
 def digest(path: Path) -> str:
     return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def canonicalize_package(source: Path, destination: Path) -> None:
-    """Normalize Helm's non-deterministic tar/gzip metadata without changing chart content."""
-    if source.resolve() == destination.resolve():
-        raise ValueError("canonical package input and output must differ")
-    with tarfile.open(source, "r:gz") as archive:
-        members = archive.getmembers()
-        if any(not (member.isfile() or member.isdir()) for member in members):
-            raise ValueError("chart package contains an unsupported non-regular member")
-        normalized = []
-        for member in sorted(members, key=lambda item: item.name):
-            path = Path(member.name)
-            if path.is_absolute() or ".." in path.parts:
-                raise ValueError("chart package contains an unsafe member path")
-            member.mtime = 0
-            member.uid = 0
-            member.gid = 0
-            member.uname = ""
-            member.gname = ""
-            member.pax_headers = {}
-            data = archive.extractfile(member).read() if member.isfile() else None
-            normalized.append((member, data))
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("wb") as output:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=output, compresslevel=9, mtime=0) as compressed:
-            with tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
-                for member, data in normalized:
-                    if data is None:
-                        archive.addfile(member)
-                    else:
-                        archive.addfile(member, io.BytesIO(data))
 
 
 def redact_manifest(path: Path) -> str:

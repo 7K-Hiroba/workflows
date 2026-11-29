@@ -941,6 +941,77 @@ exit 2
             with self.subTest(name=name):
                 self.assertTrue(os.access(ROOT / "scripts" / name, os.X_OK), name)
 
+    def test_release_reconciliation_serializes_and_scopes_the_exact_app(self) -> None:
+        path = WORKFLOWS / "release-please.yml"
+        workflow = yaml.safe_load(path.read_text())
+        self.assertIn("github.repository", workflow["concurrency"]["group"])
+        self.assertIs(workflow["concurrency"]["cancel-in-progress"], False)
+        steps = workflow["jobs"]["propose"]["steps"]
+        app = next(step for step in steps if str(step.get("uses", "")).startswith("actions/create-github-app-token@"))
+        self.assertEqual(app["with"]["app-id"], "${{ inputs.app-id }}")
+        self.assertEqual(app["with"]["repositories"], "${{ github.event.repository.name }}")
+        self.assertEqual(app["with"]["permission-contents"], "write")
+        self.assertEqual(app["with"]["permission-pull-requests"], "write")
+        verify = next(step for step in steps if step.get("id") == "app-contract")
+        for fragment in ("5765894", "7k-hiroba-release-automation", "182107532", "steps.app.outputs.app-slug", "steps.app.outputs.installation-id"):
+            self.assertIn(fragment, str(verify))
+        for step in steps:
+            if str(step.get("uses", "")).startswith("actions/checkout@"):
+                self.assertIs(step["with"].get("persist-credentials"), False)
+        self.assertNotIn("release-as", path.read_text())
+        self.assertNotIn("next-version", path.read_text())
+
+    def test_release_reconciliation_separates_tokenless_generation_from_transport(self) -> None:
+        workflow = yaml.safe_load((WORKFLOWS / "release-please.yml").read_text())
+        steps = workflow["jobs"]["propose"]["steps"]
+        by_id = {step.get("id"): step for step in steps if step.get("id")}
+        for step_id in ("resolve", "generate", "push", "verify"):
+            self.assertIn(step_id, by_id)
+            self.assertIn("inputs.library-mode == false", by_id[step_id]["if"])
+            self.assertIn("reconcile-release-pr.py " + step_id, by_id[step_id]["run"])
+        for step_id in ("generate", "verify"):
+            env = yaml.safe_dump(by_id[step_id].get("env", {}))
+            self.assertNotIn("TOKEN", env)
+            self.assertNotIn("private-key", env)
+        for step_id in ("resolve", "push"):
+            self.assertEqual(by_id[step_id]["env"]["GH_TOKEN"], "${{ steps.app.outputs.token }}")
+            self.assertEqual(by_id[step_id]["env"]["HIROBA_APP_TOKEN"], "${{ steps.app.outputs.token }}")
+        sync = by_id["sync"]
+        self.assertNotIn("GH_TOKEN", yaml.safe_dump(sync.get("env", {})))
+        sync_push = by_id["sync-push"]
+        for fragment in ("GIT_ASKPASS", "GIT_TERMINAL_PROMPT=0", "runner.temp", "trap", "git -C consumer push origin"):
+            self.assertIn(fragment, sync_push["run"])
+        self.assertIn("persist-credentials: false", (WORKFLOWS / "release-please.yml").read_text())
+        order = [step.get("id") for step in steps]
+        for earlier, later in (("sync", "preflight"), ("preflight", "select"), ("select", "resolve"), ("resolve", "generate"), ("generate", "push"), ("push", "verify")):
+            self.assertLess(order.index(earlier), order.index(later))
+
+    def test_required_validate_lane_uses_the_complete_inventory_with_pinned_helm(self) -> None:
+        path = WORKFLOWS / "validate-packages.yml"
+        text = path.read_text()
+        workflow = yaml.safe_load(text)
+        steps = workflow["jobs"]["validate"]["steps"]
+        commands = [step.get("run", "") for step in steps]
+        self.assertTrue(any("reconcile-release-outputs.py" in command and "--check" in command for command in commands))
+        self.assertTrue(any("install-ci-tools.sh helm" in command for command in commands))
+        self.assertTrue(any(str(step.get("uses", "")).startswith("actions/cache@") for step in steps))
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        for forbidden in ("packages: write", "id-token: write", "attestations: write", "pull_request_target", "secrets: inherit"):
+            self.assertNotIn(forbidden, text)
+
+    def test_library_ci_runs_focused_reconciliation_with_checksum_verified_helm(self) -> None:
+        workflow = yaml.safe_load((WORKFLOWS / "library-ci.yml").read_text())
+        contract = workflow["jobs"]["release-please-contract"]
+        text = yaml.safe_dump(contract)
+        self.assertIn("install-ci-tools.sh helm", text)
+        self.assertIn("actions/cache@", text)
+        self.assertIn("test-reconciliation", text)
+        self.assertNotIn("permissions", contract)
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertIn("test_release_output_reconciliation", makefile)
+        self.assertIn("test_release_pr_reconciliation", makefile)
+        self.assertIn("test_chart_lifecycle_generation", makefile)
+
     def test_repository_workflows_pass_pin_policy(self) -> None:
         result = subprocess.run(["python3", str(ROOT / "scripts/check-workflow-pins.py"), "--root", str(ROOT)], text=True, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

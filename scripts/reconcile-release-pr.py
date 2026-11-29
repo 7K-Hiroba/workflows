@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""Resolve, validate, and forward-only update an exact release-please PR head."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path, PurePosixPath
+from typing import Any, Iterator
+
+import yaml
+
+SCRIPT_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_ROOT))
+from lib.paths import confined_path  # noqa: E402
+
+
+def load_script(filename: str) -> Any:
+    name = "_hiroba_pr_" + filename.removesuffix(".py").replace("-", "_")
+    spec = importlib.util.spec_from_file_location(name, SCRIPT_ROOT / filename)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"cannot load {filename}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+OUTPUTS = load_script("reconcile-release-outputs.py")
+SYNC = OUTPUTS.SYNC
+from lib.metadata import discover  # noqa: E402
+
+APP_ID = "5765894"
+APP_SLUG = "7k-hiroba-release-automation"
+INSTALLATION_ID = "182107532"
+APP_NAME = APP_SLUG + "[bot]"
+APP_EMAIL = APP_ID + "+" + APP_NAME + "@users.noreply.github.com"
+CANONICAL_BRANCH = "release-please--branches--main"
+SHA = re.compile(r"^[0-9a-f]{40}$")
+DECIMAL = re.compile(r"^[0-9]+$")
+SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "HIROBA_APP_TOKEN")
+TOKEN_PERMISSIONS = {"contents": "write", "pull-requests": "write"}
+
+
+def git(repo: Path, *args: str, env: dict[str, str] | None = None, cwd: Path | None = None) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args], text=True, capture_output=True, check=False,
+        env=env, cwd=cwd,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise ValueError(f"git {args[0]} failed: {detail}")
+    return result.stdout.strip()
+
+
+def full_sha(value: Any, label: str) -> str:
+    value = str(value or "")
+    if not SHA.fullmatch(value):
+        raise ValueError(f"{label} must be a full 40-character commit SHA")
+    return value
+
+
+def validate_run_identity(run_id: Any, run_attempt: Any) -> tuple[str, str]:
+    run_id = str(run_id or "")
+    run_attempt = str(run_attempt or "")
+    if not DECIMAL.fullmatch(run_id) or not DECIMAL.fullmatch(run_attempt):
+        raise ValueError("run/attempt must be nonempty decimal strings")
+    return run_id, run_attempt
+
+
+def validate_app_identity(app: dict[str, Any]) -> None:
+    expected = {"appId": APP_ID, "appSlug": APP_SLUG, "installationId": INSTALLATION_ID}
+    for key, value in expected.items():
+        if str(app.get(key, "")) != value:
+            raise ValueError(f"unexpected release App {key}: expected {value}")
+
+
+def require_strict_rulesets(rulesets: list[dict[str, Any]], required_contexts: set[str]) -> dict[str, Any]:
+    if not required_contexts:
+        raise ValueError("relevant required checks must be declared and verified")
+    for ruleset in rulesets:
+        if ruleset.get("enforcement") != "active":
+            continue
+        conditions = ruleset.get("conditions", {}).get("ref_name", {}).get("include", [])
+        if not any(item in {"refs/heads/main", "~DEFAULT_BRANCH"} for item in conditions):
+            continue
+        for rule in ruleset.get("rules", []):
+            if rule.get("type") != "required_status_checks":
+                continue
+            parameters = rule.get("parameters", {})
+            contexts = {item.get("context") for item in parameters.get("required_status_checks", [])}
+            if parameters.get("strict_required_status_checks_policy") is not True:
+                raise ValueError("main required checks do not enforce strict up-to-date freshness")
+            missing = sorted(required_contexts - contexts)
+            if missing:
+                raise ValueError("main protection is missing relevant required checks: " + ", ".join(missing))
+            return ruleset
+    raise ValueError("no active strict main ruleset with the relevant required checks was verified")
+
+
+def resolve_release_pr(
+    transport: Any,
+    repo: Path,
+    *,
+    repository: str,
+    expected_base: str,
+    action_pr_number: int | None,
+    selection_sha: str = "",
+    app: dict[str, Any],
+    required_contexts: set[str],
+    workflow_sha: str,
+    run_id: str,
+    run_attempt: str,
+    generator: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    validate_app_identity(app)
+    run_id, run_attempt = validate_run_identity(run_id, run_attempt)
+    expected_base = full_sha(expected_base, "event main SHA")
+    workflow_sha = full_sha(workflow_sha, "producer workflow SHA")
+    require_strict_rulesets(transport.rulesets(repository), required_contexts)
+    candidates = transport.list_release_prs(repository)
+    if len(candidates) != 1:
+        raise ValueError(f"expected exactly one open Release PR, found {len(candidates)}")
+    pr = candidates[0]
+    if action_pr_number is not None and int(pr.get("number", -1)) != int(action_pr_number):
+        raise ValueError("release-please action PR hint disagrees with the independently resolved PR")
+    expected = {
+        "state": "open", "draft": False, "baseRef": "main", "headRef": CANONICAL_BRANCH,
+        "headRepository": repository, "repository": repository, "author": APP_NAME,
+    }
+    for key, value in expected.items():
+        if pr.get(key) != value:
+            raise ValueError(f"Release PR has unexpected {key}: {pr.get(key)!r}")
+    base = full_sha(pr.get("baseSha"), "PR base SHA")
+    head = full_sha(pr.get("headSha"), "PR head SHA")
+    if base != expected_base:
+        raise ValueError("Release PR base does not equal the main SHA that started this run")
+    if transport.remote_sha(repo, "main") != base or transport.remote_sha(repo, CANONICAL_BRANCH) != head:
+        raise ValueError("remote main or canonical Release PR head moved during resolution")
+    transport.fetch(repo, base, head)
+    return {
+        "schema": "inari.release-pr-binding.v1", "repository": repository,
+        "prNumber": int(pr["number"]), "actionPrNumber": action_pr_number, "baseRef": "main", "baseSha": base,
+        "headRef": CANONICAL_BRANCH, "headSha": head, "selectionSha": selection_sha,
+        "workflowSha": workflow_sha, "runId": run_id, "runAttempt": run_attempt,
+        "app": {"appId": APP_ID, "appSlug": APP_SLUG, "installationId": INSTALLATION_ID},
+        "tokenScope": {"repository": repository, "permissions": TOKEN_PERMISSIONS},
+        "requiredContexts": sorted(required_contexts), "generator": generator or {}, "deployable": False,
+    }
+
+
+def tree_entries(repo: Path, revision: str) -> dict[str, dict[str, str]]:
+    raw = git(repo, "ls-tree", "-r", "-z", revision)
+    entries = {}
+    for record in raw.split("\0"):
+        if not record:
+            continue
+        metadata, path = record.split("\t", 1)
+        mode, object_type, sha = metadata.split(" ", 2)
+        entries[path] = {"mode": mode, "type": object_type, "sha": sha}
+    return entries
+
+
+def changed_entries(old: dict[str, Any], new: dict[str, Any]) -> dict[str, tuple[dict[str, str] | None, dict[str, str] | None]]:
+    return {
+        path: (old.get(path), new.get(path))
+        for path in sorted(set(old) | set(new))
+        if old.get(path) != new.get(path)
+    }
+
+
+def blob(repo: Path, entry: dict[str, str] | None) -> bytes | None:
+    if entry is None:
+        return None
+    if entry["type"] != "blob":
+        raise ValueError("Release PR contains a non-file tree entry")
+    result = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", entry["sha"]], capture_output=True, check=False)
+    if result.returncode:
+        raise ValueError("cannot read a Release PR blob")
+    return result.stdout
+
+
+def safe_changed_entry(path: str, old: dict[str, str] | None, new: dict[str, str] | None) -> None:
+    if not path or path.startswith("/") or ".." in PurePosixPath(path).parts:
+        raise ValueError(f"Release PR contains an unsafe path: {path!r}")
+    for entry in (old, new):
+        if entry is not None and entry["mode"] not in {"100644"}:
+            raise ValueError(f"Release PR path/mode is not a regular non-executable file: {path}")
+
+
+def normalize_extra_path(package_path: str, value: str) -> str:
+    if value.startswith("/"):
+        combined = PurePosixPath(value[1:])
+    else:
+        combined = PurePosixPath(package_path) / value
+    parts = [part for part in combined.parts if part not in {"", "."}]
+    if not parts or ".." in parts:
+        raise ValueError(f"unsafe release-please extra-file path: {value}")
+    return PurePosixPath(*parts).as_posix()
+
+
+def native_version_paths(path: str) -> set[tuple[str, ...]]:
+    name = PurePosixPath(path).name
+    if name == "package-lock.json":
+        return {("version",), ("packages", "", "version")}
+    if name in {"Chart.yaml", "package.yaml", "template.yaml", "package.json"}:
+        return {("version",)}
+    if name == "extension.yaml":
+        return {("spec", "version")}
+    if name == "suite.yaml":
+        return {("target", "version")}
+    return set()
+
+
+def selection_allowlist(repo: Path, base: str) -> dict[str, dict[str, Any]]:
+    base_entries = tree_entries(repo, base)
+    config_path = "release-please-config.json"
+    if config_path not in base_entries:
+        raise ValueError("base release-please config is missing")
+    config = json.loads(blob(repo, base_entries[config_path]).decode("utf-8"))
+    allowed: dict[str, dict[str, Any]] = {
+        ".release-please-manifest.json": {"manifest": True},
+    }
+    for package_path, package in config.get("packages", {}).items():
+        changelog = normalize_extra_path(package_path, package.get("changelog-path", "CHANGELOG.md"))
+        allowed[changelog] = {"changelog": True, "package": package_path}
+        if package.get("release-type") == "node":
+            for filename in ("package.json", "package-lock.json"):
+                path = normalize_extra_path(package_path, filename)
+                allowed[path] = {"package": package_path, "structured": True, "versionPaths": native_version_paths(path)}
+        for item in package.get("extra-files", []):
+            value = item if isinstance(item, str) else item.get("path") if isinstance(item, dict) else None
+            if not isinstance(value, str):
+                raise ValueError("base release-please config has an invalid extra-file")
+            path = normalize_extra_path(package_path, value)
+            version_paths = native_version_paths(path)
+            if isinstance(item, dict) and isinstance(item.get("jsonpath"), str):
+                match = re.fullmatch(r"\$\.components\.(extension|ui)\.version", item["jsonpath"])
+                if not match or path != ".hiroba.yaml":
+                    raise ValueError(f"unsupported release-please version JSONPath: {item['jsonpath']}")
+                version_paths = {("components", match.group(1), "version")}
+            if path in allowed and not allowed[path].get("manifest"):
+                if path == ".hiroba.yaml" and allowed[path].get("structured") and not allowed[path].get("marked"):
+                    allowed[path]["versionPaths"].update(version_paths)
+                    continue
+                raise ValueError(f"ambiguous release-please ownership for {path}")
+            allowed[path] = {
+                "package": package_path, "structured": True, "versionPaths": version_paths,
+                "marked": Path(path).suffix in SYNC.SOURCE_SUFFIXES and isinstance(item, str),
+            }
+    return allowed
+
+
+def version_nodes_only(
+    before: Any,
+    after: Any,
+    allowed_paths: set[tuple[str, ...]],
+    prefix: tuple[str, ...] = (),
+) -> tuple[bool, int]:
+    if isinstance(before, dict) and isinstance(after, dict) and before.keys() == after.keys():
+        changes = 0
+        for key in before:
+            location = prefix + (key,)
+            if key == "version" and isinstance(before[key], str) and isinstance(after[key], str):
+                if before[key] == after[key]:
+                    continue
+                if location not in allowed_paths or not SEMVER.fullmatch(before[key]) or not SEMVER.fullmatch(after[key]):
+                    return False, changes
+                changes += 1
+                continue
+            valid, nested = version_nodes_only(before[key], after[key], allowed_paths, location)
+            if not valid:
+                return False, changes + nested
+            changes += nested
+        return True, changes
+    if isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
+        changes = 0
+        for index, (left, right) in enumerate(zip(before, after)):
+            valid, nested = version_nodes_only(left, right, allowed_paths, prefix + (str(index),))
+            if not valid:
+                return False, changes + nested
+            changes += nested
+        return True, changes
+    return before == after, 0
+
+
+def validate_structured_version_change(path: str, before: bytes, after: bytes, allowed_paths: set[tuple[str, ...]]) -> None:
+    if path.endswith(".json"):
+        old, new = json.loads(before), json.loads(after)
+    elif path.endswith((".yaml", ".yml")):
+        old, new = yaml.safe_load(before), yaml.safe_load(after)
+    else:
+        raise ValueError(f"selected native file is not structured version metadata: {path}")
+    valid, changes = version_nodes_only(old, new, allowed_paths)
+    if not valid or changes == 0:
+        raise ValueError(f"selected head changes an unauthorized or non-version node in {path}")
+
+
+def validate_manifest_change(before: bytes | None, after: bytes | None) -> dict[str, str]:
+    if before is None or after is None:
+        raise ValueError("selected manifest must exist at base and head")
+    old, new = json.loads(before), json.loads(after)
+    if not isinstance(old, dict) or not isinstance(new, dict) or old.keys() != new.keys():
+        raise ValueError("selected manifest component set must remain unchanged")
+    if any(not isinstance(value, str) or not SEMVER.fullmatch(value) for value in new.values()):
+        raise ValueError("selected manifest contains an invalid independent version")
+    if old == new:
+        raise ValueError("action-produced selection contains no selected version delta")
+    return new
+
+
+def validate_selection_commit(repo: Path, base: str, selection: str) -> dict[str, str]:
+    require_app_commit(repo, selection, "selection")
+    if commit_parents(repo, selection) != [base]:
+        raise ValueError("action-produced selection must have the exact base as its only parent")
+    allowlist = selection_allowlist(repo, base)
+    changes = changed_entries(tree_entries(repo, base), tree_entries(repo, selection))
+    if ".release-please-manifest.json" not in changes:
+        raise ValueError("selection proof does not update the release-please manifest")
+    selected: dict[str, str] = {}
+    for path, (old, new) in changes.items():
+        safe_changed_entry(path, old, new)
+        rule = allowlist.get(path)
+        if rule is None:
+            raise ValueError(f"unexpected B→H selected-head path: {path}")
+        before, after = blob(repo, old), blob(repo, new)
+        if rule.get("manifest"):
+            selected = validate_manifest_change(before, after)
+        elif rule.get("changelog"):
+            continue
+        elif old is None or new is None:
+            raise ValueError(f"selected native metadata may not be added or deleted: {path}")
+        elif rule.get("marked"):
+            expected_version = selected.get(rule["package"])
+            if expected_version is None:
+                # The manifest may sort after this path; validate it again in the second pass below.
+                continue
+            expected = SYNC.render_marked_source(Path(path), before, expected_version).encode("utf-8")
+            if after != expected:
+                raise ValueError(f"marked selected source has more than its canonical version update: {path}")
+        else:
+            validate_structured_version_change(path, before, after, rule["versionPaths"])
+    # Manifest ordering must not weaken marked-source validation.
+    for path, (old, new) in changes.items():
+        rule = allowlist[path]
+        if rule.get("marked"):
+            expected_version = selected.get(rule["package"])
+            if expected_version is None:
+                raise ValueError(f"marked source {path} has no selected manifest version")
+            expected = SYNC.render_marked_source(Path(path), blob(repo, old), expected_version).encode("utf-8")
+            if blob(repo, new) != expected:
+                raise ValueError(f"marked selected source has more than its canonical version update: {path}")
+    return selected
+
+
+def commit_parents(repo: Path, commit: str) -> list[str]:
+    return git(repo, "show", "-s", "--format=%P", commit).split()
+
+
+def require_app_commit(repo: Path, commit: str, label: str) -> None:
+    identity = git(repo, "show", "-s", "--format=%an%n%ae%n%cn%n%ce", commit).splitlines()
+    if identity != [APP_NAME, APP_EMAIL, APP_NAME, APP_EMAIL]:
+        raise ValueError(f"{label} commit chain is not authored and committed by the exact App")
+    if len(commit_parents(repo, commit)) != 1:
+        raise ValueError(f"{label} commit chain may not contain merge commits")
+
+
+def merge_tree(repo: Path, base: str, head: str) -> str:
+    result = subprocess.run(["git", "-C", str(repo), "merge-tree", "--write-tree", base, head], text=True, capture_output=True, check=False)
+    if result.returncode:
+        raise ValueError("exact base/head merge has conflicts: " + (result.stderr or result.stdout).strip())
+    tree = result.stdout.splitlines()[0].strip() if result.stdout else ""
+    return full_sha(tree, "merge tree SHA")
+
+
+def archive_tree(repo: Path, revision: str, destination: Path) -> None:
+    result = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", revision], capture_output=True, check=False)
+    if result.returncode:
+        raise ValueError("cannot materialize the exact Git tree")
+    destination.mkdir(parents=True)
+    with tarfile.open(fileobj=__import__("io").BytesIO(result.stdout), mode="r:") as archive:
+        for member in archive.getmembers():
+            if not (member.isdir() or member.isfile()):
+                raise ValueError("Release PR tree contains a symlink or non-regular member")
+            path = confined_path(destination, member.name, "Git tree member")
+            if member.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            extracted = archive.extractfile(member)
+            path.write_bytes(extracted.read() if extracted else b"")
+            path.chmod(stat.S_IMODE(member.mode))
+
+
+def directory_tree(repo: Path, directory: Path) -> str:
+    git_dir = git(repo, "rev-parse", "--absolute-git-dir")
+    with tempfile.TemporaryDirectory(prefix="hiroba-index-") as temporary:
+        env = os.environ.copy()
+        env["GIT_INDEX_FILE"] = str(Path(temporary) / "index")
+        subprocess.run(["git", "--git-dir", git_dir, "--work-tree", str(directory), "read-tree", "--empty"], check=True, capture_output=True, env=env)
+        subprocess.run(["git", "--git-dir", git_dir, "--work-tree", str(directory), "add", "-A", "-f"], check=True, capture_output=True, env=env, cwd=directory)
+        result = subprocess.run(["git", "--git-dir", git_dir, "write-tree"], text=True, capture_output=True, check=False, env=env)
+    if result.returncode:
+        raise ValueError("cannot compute the independently staged tree")
+    return full_sha(result.stdout.strip(), "staged tree SHA")
+
+
+def trailer(message: str, name: str) -> str:
+    values = [line[len(name) + 2:].strip() for line in message.splitlines() if line.startswith(name + ": ")]
+    if len(values) != 1 or not values[0]:
+        raise ValueError(f"reconciliation commit requires exactly one {name} trailer")
+    return values[0]
+
+
+def output_records_payload(records: list[dict[str, str]]) -> str:
+    raw = json.dumps(records, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def parse_output_records(message: str) -> list[dict[str, str]]:
+    payload = trailer(message, "Hiroba-Outputs")
+    payload += "=" * (-len(payload) % 4)
+    records = json.loads(base64.urlsafe_b64decode(payload))
+    if not isinstance(records, list) or not records:
+        raise ValueError("reconciliation commit output receipt is empty")
+    return records
+
+
+def validate_output_delta(repo: Path, parent: str, commit: str, records: list[dict[str, str]]) -> None:
+    changes = changed_entries(tree_entries(repo, parent), tree_entries(repo, commit))
+    expected = {record["path"]: record for record in records}
+    if set(changes) != set(expected):
+        raise ValueError(f"generated commit paths differ from its exact output receipt: actual={sorted(changes)}, receipt={sorted(expected)}")
+    for path, (old, new) in changes.items():
+        safe_changed_entry(path, old, new)
+        record = expected[path]
+        action = "delete" if new is None else "write"
+        if record.get("action") != action or record.get("mode") != "100644":
+            raise ValueError(f"generated commit action/mode differs from its receipt: {path}")
+        if action == "write":
+            digest = "sha256:" + hashlib.sha256(blob(repo, new)).hexdigest()
+            if record.get("sha256") != digest:
+                raise ValueError(f"generated commit digest differs from its receipt: {path}")
+
+
+def validate_reconciliation_commit(repo: Path, base: str, commit: str, parent: str) -> tuple[str, list[dict[str, str]]]:
+    require_app_commit(repo, commit, "reconciliation")
+    if commit_parents(repo, commit) != [parent]:
+        raise ValueError("reconciliation ancestry does not form the expected forward-only chain")
+    message = git(repo, "show", "-s", "--format=%B", commit)
+    if trailer(message, "Hiroba-Reconciliation") != "v1":
+        raise ValueError("unknown reconciliation commit schema")
+    if trailer(message, "Hiroba-Base-Sha") != base or trailer(message, "Hiroba-Selected-Head-Sha") != parent:
+        raise ValueError("reconciliation ancestry has the wrong base or selected parent")
+    workflow_sha = full_sha(trailer(message, "Hiroba-Workflow-Sha"), "prior reconciliation workflow SHA")
+    validate_run_identity(
+        trailer(message, "Hiroba-Run-Id"), trailer(message, "Hiroba-Run-Attempt"),
+    )
+    final_tree = merge_tree(repo, base, commit)
+    if trailer(message, "Hiroba-Final-Merge-Tree-Sha") != final_tree:
+        raise ValueError("reconciliation ancestry final merge tree does not match its receipt")
+    records = parse_output_records(message)
+    validate_output_delta(repo, parent, commit, records)
+    return workflow_sha, records
+
+
+def validate_head(repo: Path, binding: dict[str, Any]) -> tuple[str, dict[str, str]]:
+    base = full_sha(binding.get("baseSha"), "binding base")
+    head = full_sha(binding.get("headSha"), "binding head")
+    commits = git(repo, "rev-list", "--reverse", base + ".." + head).splitlines()
+    if not commits:
+        raise ValueError("Release PR has no action-produced selection ancestry")
+    selection_sha = str(binding.get("selectionSha") or "")
+    if selection_sha:
+        selection_sha = full_sha(selection_sha, "action-produced selection SHA")
+        if selection_sha != head or commits != [selection_sha]:
+            raise ValueError("fresh action-produced selection must equal the API head and have no unexplained commits")
+    elif len(commits) < 2 and binding.get("actionPrNumber") is None:
+        raise ValueError("an existing PR without new selection output requires a verified reconciliation chain")
+    selected = validate_selection_commit(repo, base, commits[0])
+    parent = commits[0]
+    for commit in commits[1:]:
+        historical_workflow, historical_records = validate_reconciliation_commit(repo, base, commit, parent)
+        validate_historical_reconciliation(
+            repo, binding, base, parent, commit, selected, historical_workflow, historical_records,
+        )
+        parent = commit
+    if parent != head:
+        raise ValueError("selected App commit chain does not terminate at the API head")
+    # Independently inspect the entire B→H delta; a clean future H→H' cannot normalize it.
+    whole = changed_entries(tree_entries(repo, base), tree_entries(repo, head))
+    for path, (old, new) in whole.items():
+        safe_changed_entry(path, old, new)
+    return commits[0], selected
+
+
+def validate_selected_tree(repo: Path, head: str, work: Path) -> dict[str, str]:
+    selected_tree = work / "selected"
+    archive_tree(repo, head, selected_tree)
+    config, manifest, _ = SYNC.generate(selected_tree)
+    for name, expected in (("release-please-config.json", config), (".release-please-manifest.json", manifest)):
+        if (selected_tree / name).read_bytes() != expected.encode("utf-8"):
+            raise ValueError(f"selected canonical metadata and {name} disagree")
+    selected_versions = json.loads(manifest)
+    discovered = {item["path"]: item["version"] for item in discover(selected_tree)["components"]}
+    for path, version in selected_versions.items():
+        if discovered.get(path) != version:
+            raise ValueError(f"release-please manifest and canonical selected metadata disagree for {path}")
+    return selected_versions
+
+
+@contextlib.contextmanager
+def without_tokens() -> Iterator[None]:
+    saved = {name: os.environ.pop(name) for name in TOKEN_VARIABLES if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
+def generator_options(binding: dict[str, Any]) -> dict[str, Any]:
+    options = binding.get("generator", {})
+    return {
+        "helm": Path(options["helm"]) if options.get("helm") else None,
+        "helm_archive": Path(options["helmArchive"]) if options.get("helmArchive") else None,
+        "pins": Path(options["pins"]) if options.get("pins") else None,
+        "producer_fixture": options.get("producerFixture") is True,
+    }
+
+
+def validate_historical_reconciliation(
+    repo: Path,
+    binding: dict[str, Any],
+    base: str,
+    parent: str,
+    commit: str,
+    selected_versions: dict[str, str],
+    workflow_sha: str,
+    records: list[dict[str, str]],
+) -> None:
+    """Recompute a historical delta instead of trusting its embedded receipt."""
+    pre_tree = merge_tree(repo, base, parent)
+    if pre_tree != git(repo, "rev-parse", parent + "^{tree}"):
+        raise ValueError("historical reconciliation parent is not a fast-forward exact-base merge")
+    with tempfile.TemporaryDirectory(prefix="hiroba-release-pr-history-") as temporary:
+        stage = Path(temporary) / "tree"
+        archive_tree(repo, pre_tree, stage)
+        if directory_tree(repo, stage) != pre_tree:
+            raise ValueError("historical reconciliation materialization differs from its parent merge tree")
+        with without_tokens():
+            generated = OUTPUTS.reconcile(
+                stage, workflow_sha=workflow_sha, **generator_options(binding),
+            )
+        canonical_tree = directory_tree(repo, stage)
+    if generated["selectedVersions"] != selected_versions:
+        raise ValueError("historical reconciliation disagrees with action-selected independent versions")
+    actual_paths = set(changed_entries(tree_entries(repo, parent), tree_entries(repo, commit)))
+    canonical_paths = set(generated["changedPaths"])
+    if actual_paths != canonical_paths:
+        raise ValueError(
+            "historical reconciliation paths are not the independently regenerated canonical outputs: "
+            f"actual={sorted(actual_paths)}, canonical={sorted(canonical_paths)}"
+        )
+    canonical_records = [
+        record for record in generated["outputs"] if record["path"] in canonical_paths
+    ]
+    if records != canonical_records:
+        raise ValueError("historical reconciliation receipt differs from independently regenerated output records")
+    actual_tree = merge_tree(repo, base, commit)
+    if canonical_tree != actual_tree:
+        raise ValueError("historical reconciliation final tree differs from independently regenerated bytes")
+
+
+def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
+    validate_app_identity(binding.get("app", {}))
+    run_id, run_attempt = validate_run_identity(binding.get("runId"), binding.get("runAttempt"))
+    expected_token_scope = {"repository": binding.get("repository"), "permissions": TOKEN_PERMISSIONS}
+    if binding.get("tokenScope") != expected_token_scope:
+        raise ValueError("reconciliation token scope must exactly match the current repository and permissions")
+    base, head = binding["baseSha"], binding["headSha"]
+    _, _ = validate_head(repo, binding)
+    workflow_sha = full_sha(binding.get("workflowSha"), "producer workflow SHA")
+    with tempfile.TemporaryDirectory(prefix="hiroba-release-pr-generate-") as temporary:
+        work = Path(temporary)
+        selected_versions = validate_selected_tree(repo, head, work)
+        pre_tree = merge_tree(repo, base, head)
+        stage = work / "merge"
+        archive_tree(repo, pre_tree, stage)
+        if directory_tree(repo, stage) != pre_tree:
+            raise ValueError("materialized pre-generation tree differs from the exact Git merge tree")
+        with without_tokens():
+            generated = OUTPUTS.reconcile(stage, workflow_sha=workflow_sha, **generator_options(binding))
+        final_tree = directory_tree(repo, stage)
+        if generated["selectedVersions"] != selected_versions:
+            raise ValueError("generation changed or disagreed with release-please selected versions")
+        changed = generated["changedPaths"]
+        records = [record for record in generated["outputs"] if record["path"] in changed]
+        candidate: dict[str, Any] = {
+            "schema": "inari.release-pr-reconciliation.v1", "repository": binding["repository"],
+            "prNumber": binding["prNumber"], "baseSha": base, "selectedHeadSha": head,
+            "preGenerationMergeTreeSha": pre_tree, "finalMergeTreeSha": final_tree,
+            "workflowSha": workflow_sha, "runId": run_id, "runAttempt": run_attempt,
+            "app": binding["app"], "tokenScope": binding["tokenScope"],
+            "selectedVersions": selected_versions, "outputs": generated["outputs"], "changedPaths": changed,
+            "generator": binding.get("generator", {}), "selectionSha": binding.get("selectionSha", ""),
+            "deployable": False,
+        }
+        if not changed:
+            if final_tree != pre_tree:
+                raise ValueError("no-op generation unexpectedly changed the exact merge tree")
+            candidate.update({"status": "no-op", "headSha": head, "current": True})
+            return candidate
+        if pre_tree != git(repo, "rev-parse", head + "^{tree}"):
+            raise ValueError("fast-forward base/head invariant does not match the pre-generation merge")
+        message = "\n".join([
+            "chore: reconcile release-selected generated outputs", "",
+            "Hiroba-Reconciliation: v1",
+            f"Hiroba-Base-Sha: {base}",
+            f"Hiroba-Selected-Head-Sha: {head}",
+            f"Hiroba-Final-Merge-Tree-Sha: {final_tree}",
+            f"Hiroba-Workflow-Sha: {workflow_sha}",
+            f"Hiroba-Run-Id: {run_id}",
+            f"Hiroba-Run-Attempt: {run_attempt}",
+            f"Hiroba-Outputs: {output_records_payload(records)}", "",
+        ])
+        env = os.environ.copy()
+        env.update({
+            "GIT_AUTHOR_NAME": APP_NAME, "GIT_AUTHOR_EMAIL": APP_EMAIL,
+            "GIT_COMMITTER_NAME": APP_NAME, "GIT_COMMITTER_EMAIL": APP_EMAIL,
+        })
+        result = subprocess.run(["git", "-C", str(repo), "commit-tree", final_tree, "-p", head], input=message, text=True, capture_output=True, check=False, env=env)
+        if result.returncode:
+            raise ValueError("cannot construct the App-authored generated-output commit")
+        new_head = full_sha(result.stdout.strip(), "generated head")
+        if merge_tree(repo, base, new_head) != final_tree:
+            raise ValueError("final merge tree differs from independently validated staging")
+        validate_output_delta(repo, head, new_head, records)
+        candidate.update({"status": "commit-created", "headSha": new_head, "current": False})
+        return candidate
+
+
+def current_pr(transport: Any, repository: str, number: int) -> dict[str, Any]:
+    candidates = transport.list_release_prs(repository)
+    matching = [pr for pr in candidates if int(pr.get("number", -1)) == number]
+    if len(matching) != 1:
+        raise ValueError("canonical Release PR disappeared or became ambiguous")
+    return matching[0]
+
+
+def push_candidate(transport: Any, repo: Path, candidate: dict[str, Any]) -> dict[str, Any]:
+    validate_run_identity(candidate.get("runId"), candidate.get("runAttempt"))
+    if candidate["status"] == "no-op":
+        pr = current_pr(transport, candidate["repository"], candidate["prNumber"])
+        if pr.get("baseSha") != candidate["baseSha"] or pr.get("headSha") != candidate["headSha"]:
+            raise ValueError("Release PR base or head moved before no-op readback")
+        if transport.remote_sha(repo, "main") != candidate["baseSha"] or transport.remote_sha(repo, CANONICAL_BRANCH) != candidate["headSha"]:
+            raise ValueError("remote base/head moved before no-op readback")
+        return {**candidate, "status": "no-op", "current": True, "remoteHeadSha": candidate["headSha"]}
+    if candidate["status"] != "commit-created":
+        raise ValueError("only a validated generated-output commit can be pushed")
+    repository = candidate["repository"]
+    pr = current_pr(transport, repository, candidate["prNumber"])
+    if pr.get("baseSha") != candidate["baseSha"] or pr.get("headSha") != candidate["selectedHeadSha"]:
+        raise ValueError("Release PR base or head moved before push")
+    if transport.remote_sha(repo, "main") != candidate["baseSha"] or transport.remote_sha(repo, CANONICAL_BRANCH) != candidate["selectedHeadSha"]:
+        raise ValueError("remote base/head lease changed before push")
+    binding = {
+        "baseSha": candidate["baseSha"], "headSha": candidate["selectedHeadSha"],
+        "selectionSha": candidate.get("selectionSha", ""),
+        "generator": candidate.get("generator", {}),
+    }
+    validate_head(repo, binding)
+    transport.push_exact(repo, CANONICAL_BRANCH, candidate["headSha"], candidate["selectedHeadSha"])
+    pr = current_pr(transport, repository, candidate["prNumber"])
+    remote_base = transport.remote_sha(repo, "main")
+    remote_head = transport.remote_sha(repo, CANONICAL_BRANCH)
+    if remote_base != candidate["baseSha"] or pr.get("baseSha") != candidate["baseSha"]:
+        return {**candidate, "status": "base-moved-after-push", "current": False, "observedBaseSha": remote_base}
+    if remote_head != candidate["headSha"] or pr.get("headSha") != candidate["headSha"]:
+        raise ValueError("post-push readback does not equal the exact generated head")
+    return {**candidate, "status": "reconciled", "current": True, "remoteHeadSha": remote_head}
+
+
+def verify_candidate(repo: Path, candidate: dict[str, Any]) -> dict[str, Any]:
+    validate_run_identity(candidate.get("runId"), candidate.get("runAttempt"))
+    if not candidate.get("current"):
+        raise ValueError("a base-moved reconciliation is not current and cannot be verified for merge")
+    final_tree = merge_tree(repo, candidate["baseSha"], candidate["headSha"])
+    if final_tree != candidate["finalMergeTreeSha"]:
+        raise ValueError("readback final merge tree differs from the validated tree")
+    with tempfile.TemporaryDirectory(prefix="hiroba-release-pr-verify-") as temporary:
+        stage = Path(temporary) / "tree"
+        archive_tree(repo, final_tree, stage)
+        with without_tokens():
+            checked = OUTPUTS.reconcile(
+                stage, workflow_sha=candidate["workflowSha"], check=True, **generator_options(candidate),
+            )
+    if checked["changedPaths"]:
+        raise ValueError("final readback inventory was not a no-op")
+    return {**candidate, "check": "passed", "readback": "passed", "current": True}
+
+
+@contextlib.contextmanager
+def ephemeral_askpass() -> Iterator[dict[str, str]]:
+    token = os.environ.get("HIROBA_APP_TOKEN", "")
+    if not token:
+        raise ValueError("HIROBA_APP_TOKEN is required only for authenticated transport")
+    with tempfile.TemporaryDirectory(prefix="hiroba-askpass-") as temporary:
+        helper = Path(temporary) / "askpass.sh"
+        helper.write_text("#!/usr/bin/env bash\ncase \"$1\" in *Username*) printf '%s\\n' x-access-token;; *) printf '%s\\n' \"$HIROBA_APP_TOKEN\";; esac\n")
+        helper.chmod(0o700)
+        env = os.environ.copy()
+        env.update({"GIT_ASKPASS": str(helper), "GIT_TERMINAL_PROMPT": "0"})
+        yield env
+        helper.unlink(missing_ok=True)
+
+
+class GitHubTransport:
+    def __init__(self) -> None:
+        if not os.environ.get("GH_TOKEN") or not os.environ.get("HIROBA_APP_TOKEN"):
+            raise ValueError("App transport requires scoped GH_TOKEN and HIROBA_APP_TOKEN")
+        if os.environ["GH_TOKEN"] != os.environ["HIROBA_APP_TOKEN"]:
+            raise ValueError("API and Git transport must use the same exactly scoped App token")
+
+    def api(self, path: str) -> Any:
+        result = subprocess.run(["gh", "api", path], text=True, capture_output=True, check=False)
+        if result.returncode:
+            raise ValueError("GitHub readback failed: " + (result.stderr or result.stdout).strip())
+        return json.loads(result.stdout)
+
+    def list_release_prs(self, repository: str) -> list[dict[str, Any]]:
+        raw = self.api(f"repos/{repository}/pulls?state=open&base=main&head={repository.split('/')[0]}:{CANONICAL_BRANCH}&per_page=100")
+        return [{
+            "number": pr["number"], "state": pr["state"], "draft": pr["draft"],
+            "baseRef": pr["base"]["ref"], "baseSha": pr["base"]["sha"],
+            "headRef": pr["head"]["ref"], "headSha": pr["head"]["sha"],
+            "headRepository": pr["head"]["repo"]["full_name"] if pr["head"].get("repo") else None,
+            "repository": repository, "author": pr["user"]["login"],
+        } for pr in raw]
+
+    def rulesets(self, repository: str) -> list[dict[str, Any]]:
+        summaries = self.api(f"repos/{repository}/rulesets?includes_parents=true&per_page=100")
+        return [self.api(f"repos/{repository}/rulesets/{item['id']}?includes_parents=true") for item in summaries]
+
+    def remote_sha(self, repo: Path, ref: str) -> str:
+        with ephemeral_askpass() as env:
+            output = git(repo, "ls-remote", "origin", "refs/heads/" + ref, env=env)
+        if not output:
+            raise ValueError(f"remote ref is missing: {ref}")
+        return full_sha(output.split()[0], "remote " + ref)
+
+    def fetch(self, repo: Path, *shas: str) -> None:
+        with ephemeral_askpass() as env:
+            git(repo, "fetch", "--no-tags", "origin", *shas, env=env)
+
+    def push_exact(self, repo: Path, branch: str, head: str, expected: str) -> None:
+        with ephemeral_askpass() as env:
+            git(
+                repo, "push", "--force", f"--force-with-lease=refs/heads/{branch}:{expected}",
+                "origin", head + ":refs/heads/" + branch, env=env,
+            )
+
+
+def write_json(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("reconciliation state must be a JSON object")
+    return value
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    resolve = commands.add_parser("resolve")
+    resolve.add_argument("--repo", type=Path, required=True)
+    resolve.add_argument("--output", type=Path, required=True)
+    resolve.add_argument("--repository", required=True)
+    resolve.add_argument("--expected-base", required=True)
+    resolve.add_argument("--action-pr-number", type=int)
+    resolve.add_argument("--selection-sha", default="")
+    resolve.add_argument("--app-id", required=True)
+    resolve.add_argument("--app-slug", required=True)
+    resolve.add_argument("--installation-id", required=True)
+    resolve.add_argument("--workflow-sha", required=True)
+    resolve.add_argument("--run-id", required=True)
+    resolve.add_argument("--run-attempt", required=True)
+    resolve.add_argument("--required-check", action="append", default=[])
+    resolve.add_argument("--helm")
+    resolve.add_argument("--helm-archive")
+    resolve.add_argument("--pins")
+    for name in ("generate", "push", "verify"):
+        command = commands.add_parser(name)
+        command.add_argument("--repo", type=Path, required=True)
+        command.add_argument("--input", type=Path, required=True)
+        command.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        if args.command == "resolve":
+            result = resolve_release_pr(
+                GitHubTransport(), args.repo.resolve(), repository=args.repository,
+                expected_base=args.expected_base, action_pr_number=args.action_pr_number,
+                selection_sha=args.selection_sha,
+                app={"appId": args.app_id, "appSlug": args.app_slug, "installationId": args.installation_id},
+                required_contexts=set(args.required_check), workflow_sha=args.workflow_sha,
+                run_id=args.run_id, run_attempt=args.run_attempt,
+                generator={"helm": args.helm, "helmArchive": args.helm_archive, "pins": args.pins},
+            )
+        elif args.command == "generate":
+            result = generate_candidate(args.repo.resolve(), read_json(args.input))
+        elif args.command == "push":
+            result = push_candidate(GitHubTransport(), args.repo.resolve(), read_json(args.input))
+        else:
+            candidate = read_json(args.input)
+            result = verify_candidate(args.repo.resolve(), candidate) if candidate.get("current") else candidate
+        write_json(args.output, result)
+        print(json.dumps(result, separators=(",", ":"), sort_keys=True))
+        return 0 if result.get("current", True) else 2
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

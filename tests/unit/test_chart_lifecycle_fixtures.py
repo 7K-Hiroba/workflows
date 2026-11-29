@@ -25,6 +25,19 @@ class ChartLifecycleFixtureTests(unittest.TestCase):
                     return yaml.safe_load(source.read())
         self.fail(f"Chart.yaml missing from {path}")
 
+    def test_fixture_uses_declarative_producer_scoped_canonical_generator(self) -> None:
+        declaration = yaml.safe_load((CHART / "ci/test.yaml").read_text())
+        self.assertEqual(declaration["upgrade"].get("generation"), {
+            "previousSource": "tests/chart-lifecycle/hiroba-nonplugin-smoke/previous-chart",
+            "provenance": "tests/chart-lifecycle/hiroba-nonplugin-smoke/provenance.json",
+        })
+        provenance = json.loads((FIXTURE / "provenance.json").read_text())
+        self.assertEqual(provenance["generator"].get("scope"), "producer-test-fixture")
+        self.assertNotIn("workflowSha", provenance["generator"])
+        script = (FIXTURE / "generate.sh").read_text()
+        self.assertIn("generate-chart-lifecycle.py", script)
+        self.assertIn("--producer-fixture", script)
+
     def test_reviewed_fixture_archives_have_exact_provenance_and_distinct_content(self) -> None:
         provenance = json.loads((FIXTURE / "provenance.json").read_text())
         self.assertEqual(provenance["schema"], "inari.chart-lifecycle-fixture-provenance.v1")

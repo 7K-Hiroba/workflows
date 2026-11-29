@@ -10,19 +10,39 @@ on:
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
 permissions: {contents: read}
+concurrency:
+  group: hiroba-release-please-${{ github.repository }}
+  cancel-in-progress: false
 jobs:
   propose:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions: {contents: write, pull-requests: write}
     steps:
       - id: app
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
-        with: {app-id: "${{ inputs.app-id }}", private-key: "${{ secrets.release-private-key }}", owner: "${{ github.repository_owner }}"}
+        with:
+          app-id: "${{ inputs.app-id }}"
+          private-key: "${{ secrets.release-private-key }}"
+          owner: "${{ github.repository_owner }}"
+          repositories: "${{ github.event.repository.name }}"
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Verify the exact App and installation
+        id: app-contract
+        env:
+          APP_ID: "${{ inputs.app-id }}"
+          APP_SLUG: "${{ steps.app.outputs.app-slug }}"
+          INSTALLATION_ID: "${{ steps.app.outputs.installation-id }}"
+        run: |
+          set -euo pipefail
+          [[ "$APP_ID" == 5765894 ]]
+          [[ "$APP_SLUG" == 7k-hiroba-release-automation ]]
+          [[ "$INSTALLATION_ID" == 182107532 ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: {path: consumer, fetch-depth: 2, token: "${{ steps.app.outputs.token }}"}
+        with: {path: consumer, fetch-depth: 0, token: "${{ steps.app.outputs.token }}", persist-credentials: false}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows, persist-credentials: false}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with: {python-version: "3.11"}
       - run: pip install --requirement .hiroba/workflows/requirements-dev.txt
@@ -36,10 +56,10 @@ jobs:
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Synchronize components through a PR when drift exists
+      - name: Stage current-version component synchronization without credentials
         if: steps.gate.outputs.skip != 'true' && inputs.library-mode == false
         id: sync
-        env: {GH_TOKEN: "${{ steps.app.outputs.token }}", ROOT: "${{ inputs.root }}"}
+        env: {ROOT: "${{ inputs.root }}"}
         run: |
           set -euo pipefail
           [[ "$ROOT" == . ]] || { echo "release-please requires repository root" >&2; exit 2; }
@@ -50,18 +70,63 @@ jobs:
           fi
           branch="chore/sync-release-please-${GITHUB_RUN_ID}"
           git -C consumer checkout -b "$branch"
-          git -C consumer config user.name "hiroba-release[bot]"
-          git -C consumer config user.email "hiroba-release[bot]@users.noreply.github.com"
+          git -C consumer config user.name "7k-hiroba-release-automation[bot]"
+          git -C consumer config user.email "5765894+7k-hiroba-release-automation[bot]@users.noreply.github.com"
           git -C consumer add -u
           git -C consumer commit -m "chore: sync release-please components"
-          git -C consumer push origin "HEAD:refs/heads/$branch"
-          existing=$(gh pr list --state open --head "$branch" --json number --jq '.[0].number')
-          if [[ -z "$existing" ]]; then
-            gh pr create --base main --head "$branch" --title "chore: sync release-please components" --body "Generated from the declarative Hiroba component layout. Merge after CI; release-please will run on the next main push."
-          fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+      - name: Push current-version sync through ephemeral authentication
+        if: steps.sync.outputs.changed == 'true' && inputs.library-mode == false
+        id: sync-push
+        env:
+          GH_TOKEN: "${{ steps.app.outputs.token }}"
+          HIROBA_APP_TOKEN: "${{ steps.app.outputs.token }}"
+          SYNC_BRANCH: "${{ steps.sync.outputs.branch }}"
+        run: |
+          set -euo pipefail
+          helper="${{ runner.temp }}/hiroba-sync-askpass-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.sh"
+          trap 'rm -f "$helper"' EXIT
+          cat > "$helper" <<'ASKPASS'
+          #!/usr/bin/env bash
+          case "$1" in *Username*) printf '%s\n' x-access-token;; *) printf '%s\n' "$HIROBA_APP_TOKEN";; esac
+          ASKPASS
+          chmod 0700 "$helper"
+          export GIT_ASKPASS="$helper" GIT_TERMINAL_PROMPT=0
+          git -C consumer push origin "HEAD:refs/heads/$SYNC_BRANCH"
+          existing=$(gh pr list --state open --head "$SYNC_BRANCH" --json number --jq '.[0].number')
+          if [[ -z "$existing" ]]; then
+            gh pr create --base main --head "$SYNC_BRANCH" --title "chore: sync release-please components" --body "Generated from the declarative Hiroba component layout. Merge after CI; release-please will run on the next main push."
+          fi
+          if git -C consumer config --get-regexp 'credential|http\..*extraheader' >/dev/null; then
+            echo "persisted checkout credentials are forbidden" >&2
+            exit 2
+          fi
+          [[ "$(git -C consumer remote get-url origin)" != *"$HIROBA_APP_TOKEN"* ]]
+      - name: Compute the checksum-verified Helm cache key
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
+        id: helm-key
+        run: echo "key=$(.hiroba/workflows/scripts/install-ci-tools.sh --cache-key helm)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
+        id: helm-cache
+        with: {path: .hiroba-cache, key: "hiroba-release-reconcile-${{ steps.helm-key.outputs.key }}"}
+      - name: Install checksum-verified Helm without App credentials
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
+        id: helm
+        env: {HIROBA_CACHE_HIT: "${{ steps.helm-cache.outputs.cache-hit }}"}
+        run: .hiroba/workflows/scripts/install-ci-tools.sh helm
+      - name: Check all current-main generated outputs before selection
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
+        id: preflight
+        run: |
+          set -euo pipefail
+          archive="$GITHUB_WORKSPACE/.hiroba-cache/helm-$(jq -r .tools.helm.sha256 .hiroba/workflows/pins/stack-testing.json).archive"
+          python3 .hiroba/workflows/scripts/reconcile-release-outputs.py --root consumer --check \
+            --workflow-sha "${{ job.workflow_sha }}" --helm "${{ runner.temp }}/hiroba-bin/helm" --helm-archive "$archive"
       - name: Open or update aggregated Release PR
         if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true'
+        id: select
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
         with:
           token: ${{ steps.app.outputs.token }}
@@ -69,6 +134,70 @@ jobs:
           manifest-file: .release-please-manifest.json
           include-component-in-tag: true
           skip-github-release: true
+      - name: Resolve and bind the exact Release PR
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
+        id: resolve
+        env:
+          GH_TOKEN: "${{ steps.app.outputs.token }}"
+          HIROBA_APP_TOKEN: "${{ steps.app.outputs.token }}"
+          ACTION_PR: "${{ steps.select.outputs.pr }}"
+          ACTION_SELECTION_SHA: "${{ steps.select.outputs.sha }}"
+        run: |
+          set -euo pipefail
+          readarray -t action_hint < <(python3 - <<'PY'
+          import json, os
+          raw = os.environ.get("ACTION_PR", "")
+          try:
+              value = json.loads(raw) if raw else {}
+          except json.JSONDecodeError:
+              value = {}
+          if not isinstance(value, dict):
+              value = {}
+          print(value.get("number", ""))
+          print(value.get("headSha", value.get("sha", "")))
+          PY
+          )
+          action_pr_number=${action_hint[0]:-}
+          action_pr_sha=${action_hint[1]:-}
+          args=()
+          if [[ -n "$action_pr_number" ]]; then args+=(--action-pr-number "$action_pr_number"); fi
+          if [[ -n "$ACTION_SELECTION_SHA" ]]; then args+=(--selection-sha "$ACTION_SELECTION_SHA"); fi
+          if [[ -z "$ACTION_SELECTION_SHA" && -n "$action_pr_sha" ]]; then args+=(--selection-sha "$action_pr_sha"); fi
+          archive="$GITHUB_WORKSPACE/.hiroba-cache/helm-$(jq -r .tools.helm.sha256 .hiroba/workflows/pins/stack-testing.json).archive"
+          python3 .hiroba/workflows/scripts/reconcile-release-pr.py resolve --repo consumer \
+            --output "${{ runner.temp }}/release-binding.json" --repository "${{ github.repository }}" \
+            --expected-base "${{ github.sha }}" --workflow-sha "${{ job.workflow_sha }}" \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --app-id "${{ inputs.app-id }}" --app-slug "${{ steps.app.outputs.app-slug }}" \
+            --installation-id "${{ steps.app.outputs.installation-id }}" \
+            --required-check "validate / result" --required-check "go / result" \
+            --required-check "ui / result" --required-check "chart / result" \
+            --required-check "compat / result" --required-check "smoke / result" \
+            --required-check "test / result" --required-check "test / plan" --required-check "test / test" \
+            --helm "${{ runner.temp }}/hiroba-bin/helm" --helm-archive "$archive" \
+            --pins .hiroba/workflows/pins/stack-testing.json "${args[@]}"
+      - name: Generate and validate the exact merge without credentials
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
+        id: generate
+        run: python3 .hiroba/workflows/scripts/reconcile-release-pr.py generate --repo consumer --input "${{ runner.temp }}/release-binding.json" --output "${{ runner.temp }}/release-candidate.json"
+      - name: Push once with the exact selected-head lease
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
+        id: push
+        env:
+          GH_TOKEN: "${{ steps.app.outputs.token }}"
+          HIROBA_APP_TOKEN: "${{ steps.app.outputs.token }}"
+        run: python3 .hiroba/workflows/scripts/reconcile-release-pr.py push --repo consumer --input "${{ runner.temp }}/release-candidate.json" --output "${{ runner.temp }}/release-pushed.json"
+      - name: Verify final readback without credentials
+        if: always() && steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
+        id: verify
+        run: python3 .hiroba/workflows/scripts/reconcile-release-pr.py verify --repo consumer --input "${{ runner.temp }}/release-pushed.json" --output "${{ runner.temp }}/release-reconciliation-receipt.json"
+      - name: Upload non-deployable reconciliation receipt
+        if: always() && steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-reconciliation-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: "${{ runner.temp }}/release-reconciliation-receipt.json"
+          if-no-files-found: warn
   result:
     if: always()
     needs: [propose]

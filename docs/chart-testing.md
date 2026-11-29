@@ -17,9 +17,12 @@ upgrade:
   currentPackage: tests/chart-lifecycle/example/current.tgz
   timeout: 5m
   assertions: tests/chart-lifecycle/example/assert.sh
+  generation:
+    previousSource: tests/chart-lifecycle/example/previous-chart
+    provenance: tests/chart-lifecycle/example/provenance.json
 ```
 
-The strict object permits no other fields. Packages and the executable assertion script must be consumer-root-relative, confined files outside the packaged chart directory. URLs, OCI references, parent traversal, escaping symlinks, missing files, and in-chart archives fail validation. Existing `install.values` apply to both phases.
+The strict object permits no other fields. Packages, the executable assertion script, `previousSource`, and `provenance` must be consumer-root-relative and confined outside the packaged chart directory. URLs, OCI references, parent traversal, escaping symlinks, missing files, and in-chart archives fail validation. Existing `install.values` apply to both phases. The new producer requires `upgrade.generation` to regenerate an opted chart; an opted chart without it fails with a migration error rather than retaining stale archives.
 
 Both archives must have the current chart's name, different versions and SHA-256 package digests, and the current version must equal the reviewed `Chart.yaml`. The current archive must also byte-match the deterministic package of prepared current source. Package hashes are checked again after execution. No mutable chart ref, Git dependency, third-party archive, or install hook is accepted.
 
@@ -36,14 +39,17 @@ PYTHONPATH=<workflow-root>/scripts python3 -m lib.chart_lifecycle canonicalize-p
 
 Canonicalization sorts members, normalizes tar ownership/mtime/PAX metadata, and sets the gzip timestamp to zero without changing chart content. Keep previous source available for review and never download a prebuilt previous/current fixture. Two independent generations must produce identical bytes.
 
-The non-plugin fixture contains reviewed previous source, current source identity, an executable generator, and `provenance.json`. Regenerate it from the workflows root with the pinned tools installed:
+The canonical `scripts/generate-chart-lifecycle.py` copies reviewed previous and final current source to independent temporary directories, verifies locked `Chart.yaml`/`Chart.lock` stability, packages with checksum-verified pinned Helm, canonicalizes both archives, reopens their metadata, and repeats the complete generation. It writes only the declared previous/current packages and provenance. Consumer `generate.sh` is only an unprivileged wrapper and is never executed by the credentialed producer workflow.
+
+Regenerate the non-plugin producer fixture from the workflows root after installing the pinned tools:
 
 ```sh
 PYTHON=.venv/bin/python HELM=<checksum-verified-pinned-helm> \
+  HELM_ARCHIVE=<checksum-verified-pinned-helm-archive> \
   tests/fixtures/non-plugin-runtime/tests/chart-lifecycle/hiroba-nonplugin-smoke/generate.sh
 ```
 
-The manifest records the pinned Helm/archive identity, deterministic algorithm, source paths, versions, filenames, and exact SHA-256 digests. The lane's `sourceSha` binds those files to the actual reviewed checkout or PR merge tree; provenance never substitutes a generated identity for source or PR-head identity.
+External consumer generation also requires `--workflow-sha <full-new-R>`, recorded as `generator.workflowSha` with `external-consumer` scope. Only real `7K-Hiroba/workflows/tests/fixtures` checkouts may use `producer-test-fixture` scope and omit that otherwise self-referential containing SHA; external repositories cannot claim the exemption. The manifest records the pinned Helm/archive identity, deterministic algorithm, confined source paths, actual versions, filenames, and exact SHA-256 digests. CI preflight and the complete inventory independently verify those identities and bytes. The lane's `sourceSha` binds files to the actual reviewed checkout or PR merge tree; provenance never substitutes a generated identity for source or PR-head identity.
 
 ## Ordered shared lifecycle
 
@@ -102,6 +108,6 @@ This lane never claims upstream functional E2E, deployed/stage/prod readiness, o
 The reviewed non-plugin fixture generated twice with byte-identical results:
 
 - Previous `0.0.9`: `sha256:c3612f04ac1d62e1edbc4409ed61603c3b2a540e82d97fce8da7ee853d0a2afe`
-- Current `0.1.0`: `sha256:e132b21d48d57234f49fff57f4807840d5b564029eaf132cb53385d882984592`
+- Current `0.1.0`: `sha256:cefc809b9a5866686bf1438974534aa4410f54e51aa9f3fe8a3291b8c8243134`
 
 Regeneration after any reviewed source change must update both packages and provenance, repeat the byte-identity check, and use the new exact digests in PR/QA evidence.

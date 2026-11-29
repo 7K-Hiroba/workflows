@@ -292,6 +292,15 @@ class ChartPackageTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(target.read_bytes(), b"known-good")
 
+    def test_cli_rejects_symlinked_output_parent_inside_chart(self) -> None:
+        chart = self.root / "symlink-parent/chart"
+        self.copy_chart(ROOT / "scaffold/charts/workflows-scaffold", chart, reverse=False)
+        output_parent = self.root / "symlink-parent/output"
+        output_parent.symlink_to(chart, target_is_directory=True)
+        result = self.run_cli(chart, output_parent / "canonical.tgz")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((chart / "canonical.tgz").exists())
+
     def test_cli_packages_monitoring_shape_with_identical_sha256(self) -> None:
         source = self.make_monitoring_shape(self.root / "monitoring-source")
         packaged = self.assert_independent_packages(source, "monitoring-shaped")

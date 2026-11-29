@@ -169,6 +169,7 @@ def package_chart(
     output = Path(os.path.abspath(output))
     if output.is_symlink() or (output.exists() and not output.is_file()):
         raise ValueError(f"canonical chart output must be a regular non-symlink file: {output}")
+    output = Path(os.path.realpath(output.parent)) / output.name
     if not chart.is_dir() or any(path.is_symlink() for path in chart.rglob("*")):
         raise ValueError(f"chart source must be a directory without symlinks: {chart}")
     if output.is_relative_to(chart):

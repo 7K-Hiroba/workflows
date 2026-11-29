@@ -18,7 +18,7 @@ from typing import Any
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.chart_lifecycle import canonicalize_package  # noqa: E402
+from lib.chart_lifecycle import canonicalize_package, is_producer_fixture_root  # noqa: E402
 from lib.chart_testing import load as load_chart_test  # noqa: E402
 
 LIBRARY_ROOT = Path(__file__).resolve().parents[1]
@@ -56,11 +56,15 @@ def verify_no_symlinks(source: Path) -> None:
 
 def package_source(source: Path, work: Path, helm: Path, label: str) -> tuple[bytes, dict[str, str]]:
     copied = work / label / "source"
+    verify_no_symlinks(source)
     shutil.copytree(source, copied)
     verify_no_symlinks(copied)
     # Dependency archives are reproducibly resolved from reviewed Chart.yaml/Chart.lock.
     shutil.rmtree(copied / "charts", ignore_errors=True)
-    prepare_environment = os.environ.copy()
+    prepare_environment = {
+        key: value for key, value in os.environ.items()
+        if key not in {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+    }
     prepare_environment["PATH"] = str(helm.parent) + os.pathsep + prepare_environment.get("PATH", "")
     subprocess.run(
         [sys.executable, str(SCRIPT_ROOT / "prepare-chart.py"), "--chart", str(copied)],
@@ -114,10 +118,12 @@ def generate_outputs(
     helm_archive: Path,
     pins_path: Path,
     producer_fixture: bool = False,
+    scope_root: Path | None = None,
 ) -> dict[str, bytes]:
     root = root.resolve()
+    scope_root = (scope_root or root).resolve()
     if producer_fixture:
-        if not root.is_relative_to(FIXTURES_ROOT.resolve()):
+        if not is_producer_fixture_root(scope_root):
             raise ValueError("producer-test-fixture scope is restricted to workflows/tests/fixtures")
         scope = "producer-test-fixture"
     else:
@@ -138,7 +144,7 @@ def generate_outputs(
     if actual_version != expected_version:
         raise ValueError(f"Helm {expected_version} is required, found {actual_version}")
 
-    declaration = load_chart_test(root, chart)
+    declaration = load_chart_test(root, chart, require_packages=False)
     if "upgrade" not in declaration:
         raise ValueError(f"{chart}: chart does not declare an upgrade lifecycle")
     declaration["chart"] = chart

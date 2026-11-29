@@ -123,7 +123,7 @@ if [[ "$LIFECYCLE" == true ]]; then
   if [[ -n "${GITHUB_EVENT_PATH:-}" && -f "$GITHUB_EVENT_PATH" ]]; then
     PR_HEAD_SHA=$(jq -r '.pull_request.head.sha // empty' "$GITHUB_EVENT_PATH")
   fi
-  lifecycle_py preflight --root "$ROOT" --chart "$CHART" --config "$WORK/chart-test.json" --work "$WORK" > "$PACKAGES"
+  lifecycle_py preflight --root "$ROOT" --chart "$CHART" --config "$WORK/chart-test.json" --work "$WORK" --workflow-sha "$WORKFLOW_SHA" > "$PACKAGES"
   lifecycle_py init --packages "$PACKAGES" --output "$STATE" --chart "$CHART" --cluster "$CLUSTER" \
     --source-sha "$SOURCE_SHA" --pr-head-sha "$PR_HEAD_SHA" --workflow-sha "$WORKFLOW_SHA" \
     --run-id "${GITHUB_RUN_ID:-local}" --run-attempt "${GITHUB_RUN_ATTEMPT:-1}" --started-at "$STARTED_AT"

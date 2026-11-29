@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -40,6 +41,7 @@ def load_yaml(path: Path) -> dict:
 
 
 def save_yaml(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(data, sort_keys=False))
 
 
@@ -88,6 +90,16 @@ def make_argocd(root: Path) -> None:
         "packages/observability-pack": "package-observability-pack",
     }
     save_yaml(config_path, config)
+    observability_path = root / "observability/observability.yaml"
+    observability = load_yaml(observability_path)
+    observability["app"] = "argocd"
+    observability["folder"] = "argocd"
+    observability["dashboards"][0]["uid"] = "argocd-overview"
+    save_yaml(observability_path, observability)
+    dashboard_path = root / "observability/dashboards/overview.json"
+    dashboard = json.loads(dashboard_path.read_text())
+    dashboard["uid"] = "argocd-overview"
+    dashboard_path.write_text(json.dumps(dashboard))
     update_smoke(root, "charts/argocd")
     chart = load_yaml(root / "charts/argocd/Chart.yaml")
     chart["name"] = "argocd"
@@ -123,6 +135,16 @@ def make_monitoring(root: Path) -> None:
         "packages/observability-pack": "package-observability-pack",
     }
     save_yaml(config_path, config)
+    observability_path = root / "observability/observability.yaml"
+    observability = load_yaml(observability_path)
+    observability["app"] = "monitoring"
+    observability["folder"] = "monitoring"
+    observability["dashboards"][0]["uid"] = "monitoring-overview"
+    save_yaml(observability_path, observability)
+    dashboard_path = root / "observability/dashboards/overview.json"
+    dashboard = json.loads(dashboard_path.read_text())
+    dashboard["uid"] = "monitoring-overview"
+    dashboard_path.write_text(json.dumps(dashboard))
     update_smoke(root, "charts/monitoring")
     chart = load_yaml(root / "charts/monitoring/Chart.yaml")
     chart["name"] = "monitoring"
@@ -131,6 +153,91 @@ def make_monitoring(root: Path) -> None:
         path = root / relative
         path.write_text(path.read_text().replace("version: 0.1.0", f"version: {version}"))
     sync(root)
+
+
+def add_chart_lifecycle(root: Path, chart_path: str) -> None:
+    chart = root / chart_path
+    fixture = root / "tests/chart-lifecycle/argocd"
+    previous = fixture / "previous-chart"
+    shutil.copytree(chart, previous)
+    previous_chart = load_yaml(previous / "Chart.yaml")
+    previous_chart["version"] = "0.0.9"
+    save_yaml(previous / "Chart.yaml", previous_chart)
+    (chart / "templates").mkdir(exist_ok=True)
+    (chart / "templates/configmap.yaml").write_text(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}-selected\ndata:\n  phase: current\n"
+    )
+    (chart / "ci").mkdir(exist_ok=True)
+    (chart / "ci/kind-values.yaml").write_text("{}\n")
+    assertion = fixture / "assert.sh"
+    assertion.write_text("#!/usr/bin/env bash\nexit 0\n")
+    assertion.chmod(0o755)
+    declaration = {
+        "schema": "inari.chart-test.v1",
+        "install": {"timeout": "5m", "values": [f"{chart_path}/ci/kind-values.yaml"]},
+        "upgrade": {
+            "previousPackage": "tests/chart-lifecycle/argocd/previous.tgz",
+            "currentPackage": "tests/chart-lifecycle/argocd/current.tgz",
+            "timeout": "5m",
+            "assertions": "tests/chart-lifecycle/argocd/assert.sh",
+            "generation": {
+                "previousSource": "tests/chart-lifecycle/argocd/previous-chart",
+                "provenance": "tests/chart-lifecycle/argocd/provenance.json",
+            },
+        },
+    }
+    save_yaml(chart / "ci/test.yaml", declaration)
+
+
+def run_inventory(root: Path, workflow_sha: str, *, check: bool = False) -> subprocess.CompletedProcess[str]:
+    pins = json.loads((ROOT / "pins/stack-testing.json").read_text())
+    archive = ROOT / ".hiroba-cache" / f"helm-{pins['tools']['helm']['sha256']}.archive"
+    helm = Path(os.environ.get("HELM", shutil.which("helm") or "/opt/bin/helm"))
+    if not archive.is_file():
+        raise AssertionError("run install-ci-tools.sh helm before the hermetic release-please contract")
+    command = [
+        str(PYTHON), str(ROOT / "scripts/reconcile-release-outputs.py"), "--root", str(root),
+        "--workflow-sha", workflow_sha, "--helm", str(helm), "--helm-archive", str(archive),
+    ]
+    if check:
+        command.append("--check")
+    env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    return subprocess.run(command, text=True, capture_output=True, check=False, env=env, timeout=90)
+
+
+def materialize_selected_changes(root: Path, changes: dict) -> None:
+    for name, change in changes.items():
+        path = Path(name)
+        if path.is_absolute() or ".." in path.parts:
+            raise AssertionError(f"unsafe release-please path: {name}")
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(change["content"])
+
+
+def commit_all(root: Path, message: str) -> str:
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-m", message], check=True, capture_output=True)
+    return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+
+
+def enable_monitoring_stack(root: Path) -> None:
+    config_path = root / ".hiroba.yaml"
+    config = load_yaml(config_path)
+    config["archetype"] = "stack"
+    config["stackTest"] = {"path": "tests/stack"}
+    save_yaml(config_path, config)
+    suite = {
+        "schema": "inari.stack-test.v1", "setupProfiles": ["kro"],
+        "covers": ["charts/monitoring", "packages/observability-pack"],
+        "install": {"script": "install.sh", "timeout": "5m"},
+        "upgrade": {"script": "upgrade.sh", "timeout": "5m"}, "diagnostics": "diagnostics.sh",
+    }
+    save_yaml(root / "tests/stack/suite.yaml", suite)
+    for name in ("install.sh", "upgrade.sh", "diagnostics.sh"):
+        path = root / "tests/stack" / name
+        path.write_text("#!/usr/bin/env bash\nexit 0\n")
+        path.chmod(0o755)
 
 
 class ReleasePleaseContractTests(unittest.TestCase):
@@ -164,13 +271,14 @@ class ReleasePleaseContractTests(unittest.TestCase):
         tags: list[dict] | None = None,
         mutate=None,
         branches: list[str] | None = None,
+        commits: list[dict] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], dict | None]:
         if mutate:
             mutate(root)
         if branches is not None:
             scenario = {"branches": branches}
         else:
-            scenario = {"root": str(root), "tags": tags or [], "commits": self.commits(root)}
+            scenario = {"root": str(root), "tags": tags or [], "commits": commits if commits is not None else self.commits(root)}
         scenario_path = self.base / f"scenario-{len(list(self.base.glob('scenario-*.json')))}.json"
         scenario_path.write_text(json.dumps(scenario))
         env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
@@ -355,6 +463,131 @@ class ReleasePleaseContractTests(unittest.TestCase):
         self.assertIn("x-release-please-version", change["content"])
         self.assertNotEqual(change["originalContent"], change["content"])
         self.assertNotIn("\r\n", change["content"])
+
+    def test_real_selection_reconciles_all_outputs_after_unchanged_version_migration(self) -> None:
+        root = self.base / "selected-outputs"
+        make_argocd(root)
+        add_chart_lifecycle(root, "charts/argocd")
+        initial = run_inventory(root, OLDER)
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        native_paths = (
+            ".hiroba.yaml", "release-please-config.json", "charts/argocd/Chart.yaml",
+            "packages/argocd/package.yaml", "templates/argocd-application/template.yaml",
+        )
+        native_before = {path: (root / path).read_bytes() for path in native_paths}
+        previous_before = (root / "tests/chart-lifecycle/argocd/previous.tgz").read_bytes()
+        current_before = (root / "tests/chart-lifecycle/argocd/current.tgz").read_bytes()
+        migrated = run_inventory(root, NEWER)
+        self.assertEqual(migrated.returncode, 0, migrated.stdout + migrated.stderr)
+        self.assertEqual(json.loads(migrated.stdout)["changedPaths"], ["tests/chart-lifecycle/argocd/provenance.json"])
+        self.assertEqual({path: (root / path).read_bytes() for path in native_paths}, native_before)
+        self.assertEqual((root / "tests/chart-lifecycle/argocd/previous.tgz").read_bytes(), previous_before)
+        self.assertEqual((root / "tests/chart-lifecycle/argocd/current.tgz").read_bytes(), current_before)
+        provenance = json.loads((root / "tests/chart-lifecycle/argocd/provenance.json").read_text())
+        self.assertEqual(provenance["generator"]["workflowSha"], NEWER)
+
+        result, payload = self.run_contract(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.validate_tags(payload, ARGOCD_TAGS)
+        config = json.loads((root / "release-please-config.json").read_text())
+        self.assertNotIn("plugins", config)
+        self.assertTrue(all("release-as" not in package for package in config["packages"].values()))
+
+        subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "Contract"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "contract@example.com"], check=True)
+        base = commit_all(root, "chore: reviewed current tree")
+        materialize_selected_changes(root, payload["changes"])
+        head = commit_all(root, "chore: release selected components")
+        merge = subprocess.check_output(["git", "-C", str(root), "merge-tree", "--write-tree", base, head], text=True).strip()
+        self.assertEqual(merge, subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD^{tree}"], text=True).strip())
+        selected = json.loads((root / ".release-please-manifest.json").read_text())
+        self.assertGreater(len(selected), 1)
+        self.assertNotEqual(selected["charts/argocd"], "0.1.0")
+
+        def source_state() -> dict[str, bytes]:
+            return {
+                path.relative_to(root).as_posix(): path.read_bytes()
+                for path in root.rglob("*") if path.is_file() and ".git" not in path.relative_to(root).parts
+            }
+
+        before_stale = source_state()
+        stale = run_inventory(root, NEWER, check=True)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("catalog.yaml", stale.stdout + stale.stderr)
+        self.assertIn("current.tgz", stale.stdout + stale.stderr)
+        self.assertEqual(source_state(), before_stale)
+        generated = run_inventory(root, NEWER)
+        self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
+        receipt = json.loads(generated.stdout)
+        self.assertEqual(receipt["workflowSha"], NEWER)
+        self.assertEqual(receipt["selectedVersions"], selected)
+
+        catalog = load_yaml(root / "catalog.yaml")
+        for entry in catalog["packages"]:
+            self.assertEqual(entry["version"], selected[f"packages/{entry['name']}"])
+        templates = load_yaml(root / "templates.yaml")
+        for entry in templates["templates"]:
+            self.assertEqual(entry["version"], selected[f"templates/{entry['name']}"])
+        provenance = json.loads((root / "tests/chart-lifecycle/argocd/provenance.json").read_text())
+        current = next(item for item in provenance["packages"] if item["phase"] == "upgrade")
+        self.assertEqual(current["chartVersion"], selected["charts/argocd"])
+        self.assertEqual(provenance["generator"]["workflowSha"], NEWER)
+        with tarfile.open(root / "tests/chart-lifecycle/argocd/current.tgz", "r:gz") as archive:
+            member = next(item for item in archive.getmembers() if item.name.endswith("/Chart.yaml"))
+            packaged = yaml.safe_load(archive.extractfile(member).read())
+        self.assertEqual(packaged["version"], selected["charts/argocd"])
+        self.assertEqual((root / "tests/chart-lifecycle/argocd/previous.tgz").read_bytes(), previous_before)
+
+        after = source_state()
+        repeated = run_inventory(root, NEWER)
+        self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+        self.assertEqual(json.loads(repeated.stdout)["changedPaths"], [])
+        self.assertEqual(source_state(), after)
+        checked = run_inventory(root, NEWER, check=True)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertEqual(source_state(), after)
+
+    def test_monitoring_one_selected_delta_keeps_full_first_stack_publish_set(self) -> None:
+        root = self.base / "monitoring-one-selection"
+        make_monitoring(root)
+        enable_monitoring_stack(root)
+        sync(root)
+        tags = [
+            "chart-monitoring-v0.1.0", "package-monitoring-stack-v0.2.0", "package-observability-pack-v0.3.0",
+        ]
+        commits = [
+            {"sha": NEWER, "message": "fix: chart only", "files": ["charts/monitoring/Chart.yaml"]},
+            {"sha": BOUNDARY, "message": "fix: tagged boundary", "files": [
+                "charts/monitoring/Chart.yaml", "packages/monitoring-stack/package.yaml", "packages/observability-pack/package.yaml",
+            ]},
+        ]
+        result, payload = self.run_contract(
+            root, tags=[{"name": tag, "sha": BOUNDARY} for tag in tags], commits=commits,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        before_manifest = json.loads((root / ".release-please-manifest.json").read_text())
+        materialize_selected_changes(root, payload["changes"])
+        after_manifest = json.loads((root / ".release-please-manifest.json").read_text())
+        changed = [path for path in before_manifest if before_manifest[path] != after_manifest[path]]
+        self.assertEqual(changed, ["charts/monitoring"])
+        reconciled = run_inventory(root, NEWER)
+        self.assertEqual(reconciled.returncode, 0, reconciled.stdout + reconciled.stderr)
+        self.assertEqual(json.loads(reconciled.stdout)["selectedVersions"], after_manifest)
+
+        subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+        plan = subprocess.run(
+            [str(PYTHON), str(ROOT / "scripts/prepare-release-plan.py"), "--root", str(root), "--source-sha", NEWER],
+            text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        release_plan = json.loads(plan.stdout)
+        self.assertEqual(
+            {item["path"] for item in release_plan["publishComponents"] if item["kind"] != "smoke"},
+            set(after_manifest),
+        )
+        self.assertIn("stack-lifecycle", release_plan["requiredLanes"])
+        self.assertNotIn("one-component", json.dumps(release_plan))
 
     def test_branch_name_round_trip_and_delimiter_characterization(self) -> None:
         valid = ["extension", "ui", "Legacy_Name", "legacy.name", "_legacy", "legacy.locks"]

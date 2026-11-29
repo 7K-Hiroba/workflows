@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -16,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PYTHON = ROOT / ".venv/bin/python"
 SCRIPT = ROOT / "scripts/generate-chart-lifecycle.py"
 REAL_HELM = shutil.which("helm") or "/opt/bin/helm"
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
 OLD_R = "1" * 40
 NEW_R = "2" * 40
 
@@ -172,6 +175,66 @@ exec "$REAL_HELM" "$@"
         result = self.run_generator("--workflow-sha", NEW_R, "--check")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.tree_bytes(), before)
+
+    def test_ci_preflight_shares_declarative_provenance_verification(self) -> None:
+        self.assertEqual(self.generate().returncode, 0)
+        from lib.chart_lifecycle import preflight
+        from lib.chart_testing import load
+
+        declaration = load(self.root, "charts/example")
+        work = self.base / "preflight"
+        work.mkdir()
+        env_path = self.fake_helm.parent
+        old_path = os.environ["PATH"]
+        old_real_helm = os.environ.get("REAL_HELM")
+        os.environ["PATH"] = str(env_path) + os.pathsep + old_path
+        os.environ["REAL_HELM"] = REAL_HELM
+        try:
+            packages = preflight(
+                self.root, "charts/example", declaration, work,
+                workflow_sha=NEW_R, pins_path=self.pins,
+            )
+            self.assertEqual(packages["current"]["version"], "0.1.0")
+            with self.assertRaisesRegex(ValueError, "workflowSha"):
+                preflight(
+                    self.root, "charts/example", declaration, work,
+                    workflow_sha=OLD_R, pins_path=self.pins,
+                )
+            provenance = self.fixture / "provenance.json"
+            document = json.loads(provenance.read_text())
+            document["packages"][1]["sha256"] = "sha256:" + "0" * 64
+            provenance.write_text(json.dumps(document))
+            with self.assertRaisesRegex(ValueError, "digest"):
+                preflight(
+                    self.root, "charts/example", declaration, work,
+                    workflow_sha=NEW_R, pins_path=self.pins,
+                )
+        finally:
+            os.environ["PATH"] = old_path
+            if old_real_helm is None:
+                os.environ.pop("REAL_HELM", None)
+            else:
+                os.environ["REAL_HELM"] = old_real_helm
+
+    def test_producer_fixture_scope_requires_authoritative_repository_checkout(self) -> None:
+        from lib.chart_lifecycle import is_producer_fixture_root
+
+        checkout = self.base / "producer-checkout"
+        fixture = checkout / "tests/fixtures/example"
+        fixture.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        previous = os.environ.get("GITHUB_REPOSITORY")
+        try:
+            os.environ["GITHUB_REPOSITORY"] = "7K-Hiroba/workflows"
+            self.assertTrue(is_producer_fixture_root(fixture))
+            self.assertFalse(is_producer_fixture_root(self.root))
+            os.environ["GITHUB_REPOSITORY"] = "7K-Hiroba/argocd"
+            self.assertFalse(is_producer_fixture_root(fixture))
+        finally:
+            if previous is None:
+                os.environ.pop("GITHUB_REPOSITORY", None)
+            else:
+                os.environ["GITHUB_REPOSITORY"] = previous
 
     def test_wrong_helm_and_fixture_scope_are_rejected_without_writes(self) -> None:
         before = self.tree_bytes()

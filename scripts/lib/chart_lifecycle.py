@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,24 @@ import yaml
 
 from lib.chart_testing import lifecycle_lane
 from lib.names import bounded_resource_name
+
+
+def is_producer_fixture_root(root: Path) -> bool:
+    """Allow containing-SHA omission only for authoritative producer fixture checkouts."""
+    root = root.resolve()
+    fixture_root = Path(__file__).resolve().parents[2] / "tests/fixtures"
+    if root.is_relative_to(fixture_root.resolve()):
+        return True
+    if os.environ.get("GITHUB_REPOSITORY") != "7K-Hiroba/workflows":
+        return False
+    result = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+        text=True, capture_output=True, check=False,
+    )
+    if result.returncode:
+        return False
+    repository_root = Path(result.stdout.strip()).resolve()
+    return root.is_relative_to(repository_root / "tests/fixtures")
 
 
 def digest(path: Path) -> str:
@@ -80,7 +99,72 @@ def package_metadata(path: Path) -> dict[str, Any]:
     return {"path": str(path), "name": document["name"], "version": document["version"], "packageDigest": digest(path)}
 
 
-def preflight(root: Path, chart: str, config: dict[str, Any], work: Path) -> dict[str, Any]:
+def verify_generation_provenance(
+    root: Path,
+    chart: str,
+    config: dict[str, Any],
+    packages: dict[str, Any],
+    *,
+    workflow_sha: str,
+    pins_path: Path | None = None,
+) -> None:
+    """Verify declarative archive provenance before any lifecycle infrastructure runs."""
+    generation = config["upgrade"].get("generation")
+    if generation is None:
+        return
+    path = root / generation["provenance"]
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("schema") != "inari.chart-lifecycle-fixture-provenance.v1":
+        raise ValueError("chart lifecycle provenance schema is invalid")
+    generator = document.get("generator")
+    if not isinstance(generator, dict):
+        raise ValueError("chart lifecycle provenance generator is required")
+    scope = generator.get("scope")
+    if scope == "producer-test-fixture":
+        if not is_producer_fixture_root(root) or "workflowSha" in generator:
+            raise ValueError("producer-test-fixture provenance scope is confined to workflows/tests/fixtures")
+    elif scope == "external-consumer":
+        if not re.fullmatch(r"[0-9a-f]{40}", workflow_sha) or generator.get("workflowSha") != workflow_sha:
+            raise ValueError("external chart provenance workflowSha must equal the exact producer workflow SHA")
+    else:
+        raise ValueError("chart lifecycle provenance has an unknown producer scope")
+    pins = json.loads((pins_path or Path(__file__).resolve().parents[2] / "pins/stack-testing.json").read_text(encoding="utf-8"))
+    helm = pins["tools"]["helm"]
+    expected_generator = {
+        "helmVersion": str(helm["version"]), "helmArchiveSha256": str(helm["sha256"]),
+        "sourceFileMtimes": "unix-epoch",
+        "archiveCanonicalization": "sorted members, normalized tar metadata, zero gzip mtime",
+    }
+    for key, expected in expected_generator.items():
+        if generator.get(key) != expected:
+            raise ValueError(f"chart lifecycle provenance generator {key} does not match the trusted pin")
+    records = document.get("packages")
+    if not isinstance(records, list) or len(records) != 2:
+        raise ValueError("chart lifecycle provenance requires previous and current package records")
+    for phase, label, source in (
+        ("install", "previous", generation["previousSource"]),
+        ("upgrade", "current", chart),
+    ):
+        record = next((item for item in records if item.get("phase") == phase), None)
+        package = packages[label]
+        expected_file = Path(config["upgrade"]["previousPackage" if label == "previous" else "currentPackage"]).name
+        if not isinstance(record, dict) or record.get("file") != expected_file or record.get("source") != source:
+            raise ValueError(f"{label} chart provenance source/file identity is invalid")
+        if record.get("chartVersion") != package["version"]:
+            raise ValueError(f"{label} chart provenance version does not match its archive")
+        if record.get("sha256") != package["packageDigest"]:
+            raise ValueError(f"{label} chart provenance digest does not match its archive")
+
+
+def preflight(
+    root: Path,
+    chart: str,
+    config: dict[str, Any],
+    work: Path,
+    *,
+    workflow_sha: str = "",
+    pins_path: Path | None = None,
+) -> dict[str, Any]:
     """Verify exact package identities and bind current bytes to reviewed source."""
     root = root.resolve()
     chart_dir = (root / chart).resolve()
@@ -103,6 +187,10 @@ def preflight(root: Path, chart: str, config: dict[str, Any], work: Path) -> dic
         raise ValueError("previous and current package versions must be distinct")
     if previous["packageDigest"] == current["packageDigest"]:
         raise ValueError("previous and current package content digests must be distinct")
+    verify_generation_provenance(
+        root, chart, config, {"previous": previous, "current": current},
+        workflow_sha=workflow_sha, pins_path=pins_path,
+    )
 
     copied = work / "reproducible" / chart_dir.name
     destination = work / "reproducible-package"
@@ -230,6 +318,7 @@ def parser() -> argparse.ArgumentParser:
     preflight_parser.add_argument("--chart", required=True)
     preflight_parser.add_argument("--config", type=Path, required=True)
     preflight_parser.add_argument("--work", type=Path, required=True)
+    preflight_parser.add_argument("--workflow-sha", default="")
     unchanged = commands.add_parser("verify-unchanged")
     unchanged.add_argument("--packages", type=Path, required=True)
     initialize = commands.add_parser("init")
@@ -272,7 +361,7 @@ def main() -> int:
             sys.stdout.write(redact_manifest(args.input))
         elif args.command == "preflight":
             config = json.loads(args.config.read_text(encoding="utf-8"))
-            packages = preflight(args.root, args.chart, config, args.work)
+            packages = preflight(args.root, args.chart, config, args.work, workflow_sha=args.workflow_sha)
             print(json.dumps(packages, separators=(",", ":"), sort_keys=True))
         elif args.command == "verify-unchanged":
             verify_unchanged(json.loads(args.packages.read_text(encoding="utf-8")))

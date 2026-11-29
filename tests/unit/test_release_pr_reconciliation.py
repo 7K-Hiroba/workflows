@@ -17,6 +17,13 @@ PYTHON = Path(sys.executable)
 SCRIPT = ROOT / "scripts/reconcile-release-pr.py"
 APP_NAME = "7k-hiroba-release-automation[bot]"
 APP_EMAIL = "5765894+7k-hiroba-release-automation[bot]@users.noreply.github.com"
+SELECTION_EMAIL = "356827774+7k-hiroba-release-automation[bot]@users.noreply.github.com"
+GITHUB_NAME = "GitHub"
+GITHUB_EMAIL = "noreply@github.com"
+GITHUB_LOGIN = "web-flow"
+BINDING_SCHEMA = "inari.release-pr-binding.v2"
+SELECTION_PROOF_SCHEMA = "inari.release-pr-selection-proof.v1"
+CANONICAL_BRANCH = "release-please--branches--main"
 APP = {"appId": "5765894", "appSlug": "7k-hiroba-release-automation", "installationId": "182107532"}
 REPOSITORY = "7K-Hiroba/argocd"
 REQUIRED = {"validate / result", "chart / result"}
@@ -30,15 +37,41 @@ def git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
     return result.stdout.strip()
 
 
-def commit(repo: Path, message: str, *, app: bool = False) -> str:
+def commit(repo: Path, message: str, *, app: bool = False, api_selection: bool = False) -> str:
     git(repo, "add", "-A")
     environment = os.environ.copy()
-    if app:
+    if app or api_selection:
         environment.update({
-            "GIT_AUTHOR_NAME": APP_NAME, "GIT_AUTHOR_EMAIL": APP_EMAIL,
-            "GIT_COMMITTER_NAME": APP_NAME, "GIT_COMMITTER_EMAIL": APP_EMAIL,
+            "GIT_AUTHOR_NAME": APP_NAME,
+            "GIT_AUTHOR_EMAIL": SELECTION_EMAIL if api_selection else APP_EMAIL,
+            "GIT_COMMITTER_NAME": GITHUB_NAME if api_selection else APP_NAME,
+            "GIT_COMMITTER_EMAIL": GITHUB_EMAIL if api_selection else APP_EMAIL,
         })
     return git(repo, "commit", "-m", message, env=environment) and git(repo, "rev-parse", "HEAD")
+
+
+def selection_proof(sha: str) -> dict:
+    return {
+        "schema": SELECTION_PROOF_SCHEMA,
+        "sha": sha,
+        "author": {"name": APP_NAME, "email": SELECTION_EMAIL, "login": APP_NAME},
+        "committer": {"name": GITHUB_NAME, "email": GITHUB_EMAIL, "login": GITHUB_LOGIN},
+        "verification": {"verified": True, "reason": "valid"},
+    }
+
+
+def api_commit(sha: str) -> dict:
+    """The real GitHub API commit shape for an App-authored web-flow selection."""
+    return {
+        "sha": sha,
+        "commit": {
+            "author": {"name": APP_NAME, "email": SELECTION_EMAIL},
+            "committer": {"name": GITHUB_NAME, "email": GITHUB_EMAIL},
+            "verification": {"verified": True, "reason": "valid"},
+        },
+        "author": {"login": APP_NAME},
+        "committer": {"login": GITHUB_LOGIN},
+    }
 
 
 def load_module():
@@ -49,16 +82,19 @@ def load_module():
 
 
 class FakeTransport:
-    def __init__(self, remote: Path, pr: dict, *, strict: bool = True) -> None:
+    def __init__(self, remote: Path, pr: dict, *, strict: bool = True, repository: str = REPOSITORY) -> None:
         self.remote = remote
         self.pr = pr
         self.strict = strict
+        self.repository = repository
         self.before_push = None
         self.after_push = None
         self.push_count = 0
+        self.commit_proofs = {}
+        self.commit_proof_calls = []
 
     def list_release_prs(self, repository: str) -> list[dict]:
-        assert repository == REPOSITORY
+        assert repository == self.repository
         return [self.pr] if self.pr.get("state", "open") == "open" else []
 
     def rulesets(self, repository: str) -> list[dict]:
@@ -78,6 +114,11 @@ class FakeTransport:
         # Test commits already exist in the local repository.
         for sha in shas:
             git(repo, "cat-file", "-e", sha + "^{commit}")
+
+    def commit_proof(self, repository: str, sha: str) -> dict | None:
+        assert repository == self.repository
+        self.commit_proof_calls.append(sha)
+        return self.commit_proofs.get(sha, api_commit(sha))
 
     def remote_sha(self, repo: Path, ref: str) -> str:
         return git(self.remote, "rev-parse", "refs/heads/" + ref)
@@ -139,14 +180,15 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         changelog = self.repo / "packages/app/CHANGELOG.md"
         changelog.write_text("# Changelog\n\n## 0.1.1\n\n* fix\n")
-        return commit(self.repo, "chore: release main", app=True)
+        return commit(self.repo, "chore: release main", api_selection=True)
 
     def binding(self, **overrides):
         value = {
+            "schema": BINDING_SCHEMA,
             "repository": REPOSITORY, "prNumber": 7, "baseRef": "main", "baseSha": self.B,
             "headRef": "release-please--branches--main", "headSha": self.S,
             "workflowSha": NEW_R, "runId": "123", "runAttempt": "1",
-            "app": APP, "selectionSha": self.S,
+            "app": APP, "selectionSha": self.S, "selectionProof": selection_proof(self.S),
             "tokenScope": {"repository": REPOSITORY, "permissions": {"contents": "write", "pull-requests": "write"}},
         }
         value.update(overrides)
@@ -211,6 +253,151 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         self.assertEqual(noop["headSha"], candidate["headSha"])
         self.assertEqual(noop["changedPaths"], [])
 
+    def assert_generation_rejected_without_candidate(self, module, binding, pattern: str) -> None:
+        before_commits = git(self.repo, "rev-list", "--all", "--count")
+        before_remote = git(self.remote, "rev-parse", "refs/heads/release-please--branches--main")
+
+        def forbidden_generation(*args, **kwargs):
+            raise AssertionError("canonical generation was reached before selection proof validation")
+
+        original = module.OUTPUTS.reconcile
+        module.OUTPUTS.reconcile = forbidden_generation
+        try:
+            with self.assertRaisesRegex(ValueError, pattern):
+                self.generate(module, binding)
+        finally:
+            module.OUTPUTS.reconcile = original
+        self.assertEqual(git(self.repo, "rev-list", "--all", "--count"), before_commits)
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"), before_remote)
+        self.assertEqual(self.transport.push_count, 0)
+
+    def test_real_api_created_signed_selection_resolves_and_generates_tokenlessly(self) -> None:
+        module = load_module()
+        original = module.OUTPUTS.reconcile
+
+        def tokenless_generation(*args, **kwargs):
+            for name in module.TOKEN_VARIABLES:
+                self.assertNotIn(name, os.environ)
+            return original(*args, **kwargs)
+
+        previous = {name: os.environ.get(name) for name in module.TOKEN_VARIABLES}
+        for name in module.TOKEN_VARIABLES:
+            os.environ[name] = "forbidden-generation-token"
+        module.OUTPUTS.reconcile = tokenless_generation
+        try:
+            try:
+                binding = self.resolve(module)
+                candidate = self.generate(module, binding)
+            except ValueError as exc:
+                self.fail(f"real API-created signed selection was rejected: {exc}")
+        finally:
+            module.OUTPUTS.reconcile = original
+            for name, value in previous.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.assertEqual(binding["schema"], BINDING_SCHEMA)
+        self.assertEqual(binding["selectionProof"], selection_proof(self.S))
+        self.assertEqual(self.transport.commit_proof_calls, [self.S])
+        self.assertEqual(candidate["status"], "commit-created")
+        self.assertEqual(candidate["selectionProof"], selection_proof(self.S))
+        self.assertEqual(self.transport.push_count, 0)
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"), self.S)
+
+    def test_invalid_selection_proof_is_rejected_before_candidate_or_push(self) -> None:
+        module = load_module()
+        cases = [("missing-proof", None)]
+        mutations = [
+            ("wrong-sha", ("sha",), "0" * 40),
+            ("verified-false", ("verification", "verified"), False),
+            ("non-boolean-verified", ("verification", "verified"), 1),
+            ("non-valid-reason", ("verification", "reason"), "unknown"),
+            ("wrong-app-author-name", ("author", "name"), "forged[bot]"),
+            ("wrong-app-author-email", ("author", "email"), APP_EMAIL),
+            ("wrong-app-author-login", ("author", "login"), "forged[bot]"),
+            ("wrong-committer-name", ("committer", "name"), APP_NAME),
+            ("wrong-committer-email", ("committer", "email"), APP_EMAIL),
+            ("wrong-committer-login", ("committer", "login"), APP_NAME),
+            ("unknown-proof-schema", ("schema",), "inari.unknown.v1"),
+        ]
+        for label, path, value in mutations:
+            proof = selection_proof(self.S)
+            target = proof
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            cases.append((label, proof))
+        forged = selection_proof(self.S)
+        forged["verification"] = {"verified": False, "reason": "unsigned"}
+        cases.append(("unsigned-local-forged-app-looking-web-flow", forged))
+
+        for label, proof in cases:
+            with self.subTest(case=label):
+                self.assert_generation_rejected_without_candidate(
+                    module, self.binding(selectionProof=proof), "selection commit proof",
+                )
+        self.assert_generation_rejected_without_candidate(
+            module, self.binding(schema="inari.release-pr-binding.v1"), "v2 selection-proof schema",
+        )
+
+    def test_resolve_rejects_missing_or_forged_api_proof_before_candidate(self) -> None:
+        module = load_module()
+        cases = []
+        for label, proof in (
+            ("missing", None),
+            ("wrong-sha", {**api_commit(self.S), "sha": "0" * 40}),
+        ):
+            cases.append((label, proof))
+        for label, verified, reason in (("unsigned", False, "unsigned"), ("non-valid", True, "unknown")):
+            proof = api_commit(self.S)
+            proof["commit"]["verification"] = {"verified": verified, "reason": reason}
+            cases.append((label, proof))
+        for label, proof in cases:
+            with self.subTest(case=label):
+                self.transport.commit_proofs[self.S] = proof
+                before_commits = git(self.repo, "rev-list", "--all", "--count")
+                before_remote = git(self.remote, "rev-parse", "refs/heads/release-please--branches--main")
+                with self.assertRaisesRegex(ValueError, "selection commit proof"):
+                    binding = self.resolve(module)
+                    self.generate(module, binding)
+                self.assertEqual(git(self.repo, "rev-list", "--all", "--count"), before_commits)
+                self.assertEqual(git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"), before_remote)
+                self.assertEqual(self.transport.push_count, 0)
+
+    def test_human_selection_cannot_use_a_forged_app_api_proof(self) -> None:
+        module = load_module()
+        tree = git(self.repo, "rev-parse", self.S + "^{tree}")
+        result = subprocess.run(
+            ["git", "-C", str(self.repo), "commit-tree", tree, "-p", self.B],
+            input="chore: human forged selection\n", text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        human = result.stdout.strip()
+        binding = self.binding(headSha=human, selectionSha=human, selectionProof=selection_proof(human))
+        self.assert_generation_rejected_without_candidate(module, binding, "selection commit proof|fetched Git identity")
+
+    def test_web_flow_reconciliation_commit_remains_forbidden(self) -> None:
+        module = load_module()
+        canonical = self.generate(module)
+        message = git(self.repo, "show", "-s", "--format=%B", canonical["headSha"])
+        environment = os.environ.copy()
+        environment.update({
+            "GIT_AUTHOR_NAME": APP_NAME, "GIT_AUTHOR_EMAIL": APP_EMAIL,
+            "GIT_COMMITTER_NAME": GITHUB_NAME, "GIT_COMMITTER_EMAIL": GITHUB_EMAIL,
+        })
+        result = subprocess.run(
+            ["git", "-C", str(self.repo), "commit-tree", canonical["finalMergeTreeSha"], "-p", self.S],
+            input=message, text=True, capture_output=True, check=False, env=environment,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        web_flow = result.stdout.strip()
+        before_commits = git(self.repo, "rev-list", "--all", "--count")
+        self.assert_generation_rejected_without_candidate(
+            module, self.binding(headSha=web_flow, selectionSha=""), "reconciliation.*App",
+        )
+        self.assertEqual(git(self.repo, "rev-list", "--all", "--count"), before_commits)
+
     def test_unexpected_selected_source_and_generated_output_fail_before_push(self) -> None:
         for path in (".github/workflows/validate.yml", "catalog.yaml"):
             with self.subTest(path=path):
@@ -220,7 +407,7 @@ class ReleasePRReconciliationTests(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("tampered\n")
                 git(self.repo, "reset", "--soft", self.B)
-                self.S = commit(self.repo, "chore: release main", app=True)
+                self.S = commit(self.repo, "chore: release main", api_selection=True)
                 self.pr["headSha"] = self.S
                 module = load_module()
                 with self.assertRaisesRegex(ValueError, "B→H|selected head"):
@@ -232,7 +419,7 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         chart = self.repo / "charts/workflows-scaffold/Chart.yaml"
         chart.write_text(chart.read_text() + "dependencies:\n  - {name: child, version: 0.0.1}\n")
         git(self.repo, "reset", "--soft", self.B)
-        self.S = commit(self.repo, "chore: release main", app=True)
+        self.S = commit(self.repo, "chore: release main", api_selection=True)
         self.pr["headSha"] = self.S
         with self.assertRaisesRegex(ValueError, "unauthorized|non-version|B→H"):
             self.generate(module)
@@ -276,15 +463,14 @@ class ReleasePRReconciliationTests(unittest.TestCase):
 
     def test_missing_action_proof_and_wrong_app_identity_fail_closed(self) -> None:
         module = load_module()
-        with self.assertRaisesRegex(ValueError, "selection"):
-            self.generate(module, self.binding(selectionSha=""))
+        self.assert_generation_rejected_without_candidate(module, self.binding(selectionSha=""), "selection")
         with self.assertRaisesRegex(ValueError, "installation"):
             self.resolve(module, app={**APP, "installationId": "wrong"})
-        with self.assertRaisesRegex(ValueError, "token scope"):
-            self.generate(module, self.binding(tokenScope={
-                "repository": REPOSITORY,
-                "permissions": {"contents": "write", "pull-requests": "write", "issues": "write"},
-            }))
+        self.assertEqual(self.transport.push_count, 0)
+        self.assert_generation_rejected_without_candidate(module, self.binding(tokenScope={
+            "repository": REPOSITORY,
+            "permissions": {"contents": "write", "pull-requests": "write", "issues": "write"},
+        }), "token scope")
 
     def test_run_identity_is_validated_before_resolve_transport(self) -> None:
         module = load_module()
@@ -301,6 +487,7 @@ class ReleasePRReconciliationTests(unittest.TestCase):
                 transport.list_release_prs = forbidden_transport
                 transport.remote_sha = forbidden_transport
                 transport.fetch = forbidden_transport
+                transport.commit_proof = forbidden_transport
                 identity = {"run_id": "123", "run_attempt": "1", field: value}
                 with self.assertRaisesRegex(ValueError, "run/attempt"):
                     module.resolve_release_pr(
@@ -349,6 +536,22 @@ class ReleasePRReconciliationTests(unittest.TestCase):
                     git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"), self.S,
                 )
 
+    def test_commit_proof_uses_the_exact_github_commit_endpoint(self) -> None:
+        module = load_module()
+        transport = object.__new__(module.GitHubTransport)
+        calls = []
+
+        def api(path: str):
+            calls.append(path)
+            return api_commit(self.S)
+
+        transport.api = api
+        self.assertEqual(transport.commit_proof(REPOSITORY, self.S), api_commit(self.S))
+        self.assertEqual(calls, [f"repos/{REPOSITORY}/commits/{self.S}"])
+        with self.assertRaisesRegex(ValueError, "full 40-character"):
+            transport.commit_proof(REPOSITORY, self.S[:7])
+        self.assertEqual(len(calls), 1)
+
     def test_strict_freshness_and_relevant_checks_are_required(self) -> None:
         module = load_module()
         self.transport.strict = False
@@ -365,7 +568,7 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         def move_head():
             git(self.repo, "checkout", "-q", "release-please--branches--main")
             (self.repo / "packages/app/CHANGELOG.md").write_text("# moved\n")
-            moved = commit(self.repo, "chore: release main", app=True)
+            moved = commit(self.repo, "chore: release main", api_selection=True)
             git(self.repo, "push", "--force", "origin", moved + ":refs/heads/release-please--branches--main")
             self.pr["headSha"] = moved
 

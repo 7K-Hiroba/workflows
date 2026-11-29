@@ -12,6 +12,7 @@ from pathlib import Path
 
 import yaml
 
+from tests.unit import test_release_pr_reconciliation as release_pr
 from tests.unit.test_release_metadata import tree_bytes, write_marked_versions
 from tests.unit.test_validate_repository import make_valid_repo
 
@@ -464,6 +465,97 @@ class ReleasePleaseContractTests(unittest.TestCase):
         self.assertIn("x-release-please-version", change["content"])
         self.assertNotEqual(change["originalContent"], change["content"])
         self.assertNotIn("\r\n", change["content"])
+
+    def test_real_api_selection_shape_resolve_and_tokenless_generate(self) -> None:
+        root = self.base / "api-selection-resolve-generate"
+        make_valid_repo(root)
+        for script in ("sync-release-please-config.py", "build-indexes.py", "render-observability.py"):
+            result = subprocess.run(
+                [str(PYTHON), str(ROOT / "scripts" / script), "--root", str(root)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result, payload = self.run_contract(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(payload["version"], "17.6.0")
+        self.assertEqual(len(payload["pullRequests"]), 1)
+
+        release_pr.git(root, "init", "-q", "-b", "main")
+        release_pr.git(root, "config", "user.name", "Reviewer")
+        release_pr.git(root, "config", "user.email", "reviewer@example.com")
+        base = commit_all(root, "chore: reviewed base")
+        remote = self.base / "api-selection-remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True, capture_output=True)
+        release_pr.git(root, "remote", "add", "origin", str(remote))
+        release_pr.git(root, "push", "origin", "main")
+        release_pr.git(root, "checkout", "-q", "-b", release_pr.CANONICAL_BRANCH)
+        materialize_selected_changes(root, payload["changes"])
+        selection = release_pr.commit(root, "chore: release main", api_selection=True)
+        release_pr.git(root, "push", "origin", release_pr.CANONICAL_BRANCH)
+
+        repository = "7K-Hiroba/workflows"
+        pr = {
+            "number": 61, "state": "open", "draft": False, "baseRef": "main", "baseSha": base,
+            "headRef": release_pr.CANONICAL_BRANCH, "headSha": selection,
+            "headRepository": repository, "author": release_pr.APP_NAME, "repository": repository,
+        }
+        transport = release_pr.FakeTransport(remote, pr, repository=repository)
+        module = release_pr.load_module()
+        binding = module.resolve_release_pr(
+            transport, root, repository=repository, expected_base=base, action_pr_number=61,
+            selection_sha=selection, app=release_pr.APP, required_contexts=release_pr.REQUIRED,
+            workflow_sha="98fa4598a4292e076c33a5d13996a3e99f7ffdb5",
+            run_id="46309723467", run_attempt="1",
+        )
+        self.assertEqual(binding["schema"], release_pr.BINDING_SCHEMA)
+        self.assertEqual(binding["selectionProof"], release_pr.selection_proof(selection))
+        self.assertEqual(binding["baseSha"], base)
+        self.assertEqual(binding["headSha"], selection)
+        self.assertEqual(transport.commit_proof_calls, [selection])
+
+        original = module.OUTPUTS.reconcile
+
+        def tokenless_generation(*args, **kwargs):
+            for name in module.TOKEN_VARIABLES:
+                self.assertNotIn(name, os.environ)
+            return original(*args, **kwargs)
+
+        previous = {name: os.environ.get(name) for name in module.TOKEN_VARIABLES}
+        for name in module.TOKEN_VARIABLES:
+            os.environ[name] = "forbidden-contract-generation-token"
+        module.OUTPUTS.reconcile = tokenless_generation
+        try:
+            candidate = module.generate_candidate(root, binding)
+            historical = module.generate_candidate(root, {
+                **binding, "headSha": candidate["headSha"], "selectionSha": "", "actionPrNumber": None,
+            })
+        finally:
+            module.OUTPUTS.reconcile = original
+            for name, value in previous.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+        self.assertEqual(candidate["status"], "commit-created")
+        self.assertTrue(candidate["changedPaths"])
+        self.assertEqual(candidate["selectionProof"], binding["selectionProof"])
+        self.assertEqual(candidate["selectedVersions"], json.loads((root / ".release-please-manifest.json").read_text()))
+        self.assertEqual(
+            release_pr.git(root, "show", "-s", "--format=%P", candidate["headSha"]).split(), [selection],
+        )
+        self.assertEqual(
+            release_pr.git(root, "show", "-s", "--format=%an%n%ae%n%cn%n%ce", candidate["headSha"]).splitlines(),
+            [release_pr.APP_NAME, release_pr.APP_EMAIL, release_pr.APP_NAME, release_pr.APP_EMAIL],
+        )
+        self.assertEqual(historical["status"], "no-op")
+        self.assertEqual(historical["headSha"], candidate["headSha"])
+        self.assertEqual(historical["changedPaths"], [])
+        self.assertEqual(transport.commit_proof_calls, [selection])
+        self.assertEqual(transport.push_count, 0)
+        self.assertEqual(
+            release_pr.git(remote, "rev-parse", "refs/heads/" + release_pr.CANONICAL_BRANCH), selection,
+        )
 
     def test_real_selection_reconciles_all_outputs_after_unchanged_version_migration(self) -> None:
         root = self.base / "selected-outputs"

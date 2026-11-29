@@ -46,6 +46,12 @@ APP_SLUG = "7k-hiroba-release-automation"
 INSTALLATION_ID = "182107532"
 APP_NAME = APP_SLUG + "[bot]"
 APP_EMAIL = APP_ID + "+" + APP_NAME + "@users.noreply.github.com"
+SELECTION_APP_EMAIL = "356827774+" + APP_NAME + "@users.noreply.github.com"
+GITHUB_NAME = "GitHub"
+GITHUB_EMAIL = "noreply@github.com"
+GITHUB_LOGIN = "web-flow"
+BINDING_SCHEMA = "inari.release-pr-binding.v2"
+SELECTION_PROOF_SCHEMA = "inari.release-pr-selection-proof.v1"
 CANONICAL_BRANCH = "release-please--branches--main"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 DECIMAL = re.compile(r"^[0-9]+$")
@@ -85,6 +91,61 @@ def validate_app_identity(app: dict[str, Any]) -> None:
     for key, value in expected.items():
         if str(app.get(key, "")) != value:
             raise ValueError(f"unexpected release App {key}: expected {value}")
+
+
+def expected_selection_proof(selection: str) -> dict[str, Any]:
+    return {
+        "schema": SELECTION_PROOF_SCHEMA,
+        "sha": selection,
+        "author": {"name": APP_NAME, "email": SELECTION_APP_EMAIL, "login": APP_NAME},
+        "committer": {"name": GITHUB_NAME, "email": GITHUB_EMAIL, "login": GITHUB_LOGIN},
+        "verification": {"verified": True, "reason": "valid"},
+    }
+
+
+def nested_value(value: Any, *path: str) -> Any:
+    for key in path:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def validate_selection_proof(repo: Path, selection: str, proof: Any) -> None:
+    verified = nested_value(proof, "verification", "verified")
+    if verified is not True or proof != expected_selection_proof(selection):
+        raise ValueError("selection commit proof does not match the exact verified App/GitHub API identity")
+    identity = git(repo, "show", "-s", "--format=%an%n%ae%n%cn%n%ce", selection).splitlines()
+    expected = [APP_NAME, SELECTION_APP_EMAIL, GITHUB_NAME, GITHUB_EMAIL]
+    if identity != expected:
+        raise ValueError("selection commit proof does not match the fetched Git author/committer identity")
+    if len(commit_parents(repo, selection)) != 1:
+        raise ValueError("selection commit proof requires a single-parent selection commit")
+
+
+def api_selection_proof(repo: Path, selection: str, raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("selection commit proof is missing from the authenticated GitHub readback")
+    proof = {
+        "schema": SELECTION_PROOF_SCHEMA,
+        "sha": nested_value(raw, "sha"),
+        "author": {
+            "name": nested_value(raw, "commit", "author", "name"),
+            "email": nested_value(raw, "commit", "author", "email"),
+            "login": nested_value(raw, "author", "login"),
+        },
+        "committer": {
+            "name": nested_value(raw, "commit", "committer", "name"),
+            "email": nested_value(raw, "commit", "committer", "email"),
+            "login": nested_value(raw, "committer", "login"),
+        },
+        "verification": {
+            "verified": nested_value(raw, "commit", "verification", "verified"),
+            "reason": nested_value(raw, "commit", "verification", "reason"),
+        },
+    }
+    validate_selection_proof(repo, selection, proof)
+    return proof
 
 
 def require_strict_rulesets(rulesets: list[dict[str, Any]], required_contexts: set[str]) -> dict[str, Any]:
@@ -149,12 +210,27 @@ def resolve_release_pr(
         raise ValueError("Release PR base does not equal the main SHA that started this run")
     if transport.remote_sha(repo, "main") != base or transport.remote_sha(repo, CANONICAL_BRANCH) != head:
         raise ValueError("remote main or canonical Release PR head moved during resolution")
+    selection_sha = full_sha(selection_sha, "action-produced selection SHA") if selection_sha else ""
     transport.fetch(repo, base, head)
+    commits = git(repo, "rev-list", "--reverse", base + ".." + head).splitlines()
+    if not commits:
+        raise ValueError("Release PR has no action-produced selection ancestry")
+    if selection_sha:
+        if selection_sha != head or commits != [selection_sha]:
+            raise ValueError("fresh action-produced selection must equal the API head and have no unexplained commits")
+        selection = selection_sha
+    else:
+        if len(commits) < 2 and action_pr_number is None:
+            raise ValueError("an existing PR without new selection output requires a verified reconciliation chain")
+        selection = commits[0]
+    proof = api_selection_proof(repo, selection, transport.commit_proof(repository, selection))
+    if commit_parents(repo, selection) != [base]:
+        raise ValueError("selection commit proof does not have the exact base as its only parent")
     return {
-        "schema": "inari.release-pr-binding.v1", "repository": repository,
+        "schema": BINDING_SCHEMA, "repository": repository,
         "prNumber": int(pr["number"]), "actionPrNumber": action_pr_number, "baseRef": "main", "baseSha": base,
         "headRef": CANONICAL_BRANCH, "headSha": head, "selectionSha": selection_sha,
-        "workflowSha": workflow_sha, "runId": run_id, "runAttempt": run_attempt,
+        "selectionProof": proof, "workflowSha": workflow_sha, "runId": run_id, "runAttempt": run_attempt,
         "app": {"appId": APP_ID, "appSlug": APP_SLUG, "installationId": INSTALLATION_ID},
         "tokenScope": {"repository": repository, "permissions": TOKEN_PERMISSIONS},
         "requiredContexts": sorted(required_contexts), "generator": generator or {}, "deployable": False,
@@ -321,8 +397,8 @@ def validate_manifest_change(before: bytes | None, after: bytes | None) -> dict[
     return new
 
 
-def validate_selection_commit(repo: Path, base: str, selection: str) -> dict[str, str]:
-    require_app_commit(repo, selection, "selection")
+def validate_selection_commit(repo: Path, base: str, selection: str, proof: Any) -> dict[str, str]:
+    validate_selection_proof(repo, selection, proof)
     if commit_parents(repo, selection) != [base]:
         raise ValueError("action-produced selection must have the exact base as its only parent")
     allowlist = selection_allowlist(repo, base)
@@ -489,7 +565,7 @@ def validate_head(repo: Path, binding: dict[str, Any]) -> tuple[str, dict[str, s
             raise ValueError("fresh action-produced selection must equal the API head and have no unexplained commits")
     elif len(commits) < 2 and binding.get("actionPrNumber") is None:
         raise ValueError("an existing PR without new selection output requires a verified reconciliation chain")
-    selected = validate_selection_commit(repo, base, commits[0])
+    selected = validate_selection_commit(repo, base, commits[0], binding.get("selectionProof"))
     parent = commits[0]
     for commit in commits[1:]:
         historical_workflow, historical_records = validate_reconciliation_commit(repo, base, commit, parent)
@@ -584,6 +660,8 @@ def validate_historical_reconciliation(
 
 
 def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
+    if binding.get("schema") != BINDING_SCHEMA:
+        raise ValueError("release PR binding must use the exact v2 selection-proof schema")
     validate_app_identity(binding.get("app", {}))
     run_id, run_attempt = validate_run_identity(binding.get("runId"), binding.get("runAttempt"))
     expected_token_scope = {"repository": binding.get("repository"), "permissions": TOKEN_PERMISSIONS}
@@ -615,7 +693,7 @@ def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
             "app": binding["app"], "tokenScope": binding["tokenScope"],
             "selectedVersions": selected_versions, "outputs": generated["outputs"], "changedPaths": changed,
             "generator": binding.get("generator", {}), "selectionSha": binding.get("selectionSha", ""),
-            "deployable": False,
+            "selectionProof": binding["selectionProof"], "deployable": False,
         }
         if not changed:
             if final_tree != pre_tree:
@@ -679,6 +757,7 @@ def push_candidate(transport: Any, repo: Path, candidate: dict[str, Any]) -> dic
     binding = {
         "baseSha": candidate["baseSha"], "headSha": candidate["selectedHeadSha"],
         "selectionSha": candidate.get("selectionSha", ""),
+        "selectionProof": candidate.get("selectionProof"),
         "generator": candidate.get("generator", {}),
     }
     validate_head(repo, binding)
@@ -753,6 +832,10 @@ class GitHubTransport:
     def rulesets(self, repository: str) -> list[dict[str, Any]]:
         summaries = self.api(f"repos/{repository}/rulesets?includes_parents=true&per_page=100")
         return [self.api(f"repos/{repository}/rulesets/{item['id']}?includes_parents=true") for item in summaries]
+
+    def commit_proof(self, repository: str, sha: str) -> Any:
+        sha = full_sha(sha, "selection proof SHA")
+        return self.api(f"repos/{repository}/commits/{sha}")
 
     def remote_sha(self, repo: Path, ref: str) -> str:
         with ephemeral_askpass() as env:

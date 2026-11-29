@@ -48,6 +48,7 @@ APP_NAME = APP_SLUG + "[bot]"
 APP_EMAIL = APP_ID + "+" + APP_NAME + "@users.noreply.github.com"
 CANONICAL_BRANCH = "release-please--branches--main"
 SHA = re.compile(r"^[0-9a-f]{40}$")
+DECIMAL = re.compile(r"^[0-9]+$")
 SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "HIROBA_APP_TOKEN")
 TOKEN_PERMISSIONS = {"contents": "write", "pull-requests": "write"}
@@ -69,6 +70,14 @@ def full_sha(value: Any, label: str) -> str:
     if not SHA.fullmatch(value):
         raise ValueError(f"{label} must be a full 40-character commit SHA")
     return value
+
+
+def validate_run_identity(run_id: Any, run_attempt: Any) -> tuple[str, str]:
+    run_id = str(run_id or "")
+    run_attempt = str(run_attempt or "")
+    if not DECIMAL.fullmatch(run_id) or not DECIMAL.fullmatch(run_attempt):
+        raise ValueError("run/attempt must be nonempty decimal strings")
+    return run_id, run_attempt
 
 
 def validate_app_identity(app: dict[str, Any]) -> None:
@@ -117,6 +126,7 @@ def resolve_release_pr(
     generator: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     validate_app_identity(app)
+    run_id, run_attempt = validate_run_identity(run_id, run_attempt)
     expected_base = full_sha(expected_base, "event main SHA")
     workflow_sha = full_sha(workflow_sha, "producer workflow SHA")
     require_strict_rulesets(transport.rulesets(repository), required_contexts)
@@ -144,7 +154,7 @@ def resolve_release_pr(
         "schema": "inari.release-pr-binding.v1", "repository": repository,
         "prNumber": int(pr["number"]), "actionPrNumber": action_pr_number, "baseRef": "main", "baseSha": base,
         "headRef": CANONICAL_BRANCH, "headSha": head, "selectionSha": selection_sha,
-        "workflowSha": workflow_sha, "runId": str(run_id), "runAttempt": str(run_attempt),
+        "workflowSha": workflow_sha, "runId": run_id, "runAttempt": run_attempt,
         "app": {"appId": APP_ID, "appSlug": APP_SLUG, "installationId": INSTALLATION_ID},
         "tokenScope": {"repository": repository, "permissions": TOKEN_PERMISSIONS},
         "requiredContexts": sorted(required_contexts), "generator": generator or {}, "deployable": False,
@@ -455,8 +465,9 @@ def validate_reconciliation_commit(repo: Path, base: str, commit: str, parent: s
     if trailer(message, "Hiroba-Base-Sha") != base or trailer(message, "Hiroba-Selected-Head-Sha") != parent:
         raise ValueError("reconciliation ancestry has the wrong base or selected parent")
     workflow_sha = full_sha(trailer(message, "Hiroba-Workflow-Sha"), "prior reconciliation workflow SHA")
-    if not trailer(message, "Hiroba-Run-Id").isdigit() or not trailer(message, "Hiroba-Run-Attempt").isdigit():
-        raise ValueError("reconciliation ancestry lacks its run/attempt proof")
+    validate_run_identity(
+        trailer(message, "Hiroba-Run-Id"), trailer(message, "Hiroba-Run-Attempt"),
+    )
     final_tree = merge_tree(repo, base, commit)
     if trailer(message, "Hiroba-Final-Merge-Tree-Sha") != final_tree:
         raise ValueError("reconciliation ancestry final merge tree does not match its receipt")
@@ -574,6 +585,7 @@ def validate_historical_reconciliation(
 
 def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
     validate_app_identity(binding.get("app", {}))
+    run_id, run_attempt = validate_run_identity(binding.get("runId"), binding.get("runAttempt"))
     expected_token_scope = {"repository": binding.get("repository"), "permissions": TOKEN_PERMISSIONS}
     if binding.get("tokenScope") != expected_token_scope:
         raise ValueError("reconciliation token scope must exactly match the current repository and permissions")
@@ -599,7 +611,7 @@ def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
             "schema": "inari.release-pr-reconciliation.v1", "repository": binding["repository"],
             "prNumber": binding["prNumber"], "baseSha": base, "selectedHeadSha": head,
             "preGenerationMergeTreeSha": pre_tree, "finalMergeTreeSha": final_tree,
-            "workflowSha": workflow_sha, "runId": str(binding["runId"]), "runAttempt": str(binding["runAttempt"]),
+            "workflowSha": workflow_sha, "runId": run_id, "runAttempt": run_attempt,
             "app": binding["app"], "tokenScope": binding["tokenScope"],
             "selectedVersions": selected_versions, "outputs": generated["outputs"], "changedPaths": changed,
             "generator": binding.get("generator", {}), "selectionSha": binding.get("selectionSha", ""),
@@ -619,8 +631,8 @@ def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
             f"Hiroba-Selected-Head-Sha: {head}",
             f"Hiroba-Final-Merge-Tree-Sha: {final_tree}",
             f"Hiroba-Workflow-Sha: {workflow_sha}",
-            f"Hiroba-Run-Id: {binding['runId']}",
-            f"Hiroba-Run-Attempt: {binding['runAttempt']}",
+            f"Hiroba-Run-Id: {run_id}",
+            f"Hiroba-Run-Attempt: {run_attempt}",
             f"Hiroba-Outputs: {output_records_payload(records)}", "",
         ])
         env = os.environ.copy()
@@ -648,6 +660,7 @@ def current_pr(transport: Any, repository: str, number: int) -> dict[str, Any]:
 
 
 def push_candidate(transport: Any, repo: Path, candidate: dict[str, Any]) -> dict[str, Any]:
+    validate_run_identity(candidate.get("runId"), candidate.get("runAttempt"))
     if candidate["status"] == "no-op":
         pr = current_pr(transport, candidate["repository"], candidate["prNumber"])
         if pr.get("baseSha") != candidate["baseSha"] or pr.get("headSha") != candidate["headSha"]:
@@ -681,6 +694,7 @@ def push_candidate(transport: Any, repo: Path, candidate: dict[str, Any]) -> dic
 
 
 def verify_candidate(repo: Path, candidate: dict[str, Any]) -> dict[str, Any]:
+    validate_run_identity(candidate.get("runId"), candidate.get("runAttempt"))
     if not candidate.get("current"):
         raise ValueError("a base-moved reconciliation is not current and cannot be verified for merge")
     final_tree = merge_tree(repo, candidate["baseSha"], candidate["headSha"])

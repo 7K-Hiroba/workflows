@@ -285,6 +285,69 @@ class ReleasePRReconciliationTests(unittest.TestCase):
                 "permissions": {"contents": "write", "pull-requests": "write", "issues": "write"},
             }))
 
+    def test_run_identity_is_validated_before_resolve_transport(self) -> None:
+        module = load_module()
+        malformed = ("", "qa-run", " 1", "+1", "1.0", "١")
+        cases = [("run_id", value) for value in malformed] + [("run_attempt", value) for value in malformed]
+
+        def forbidden_transport(*args, **kwargs):
+            raise AssertionError("transport was reached before run identity validation")
+
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                transport = FakeTransport(self.remote, self.pr)
+                transport.rulesets = forbidden_transport
+                transport.list_release_prs = forbidden_transport
+                transport.remote_sha = forbidden_transport
+                transport.fetch = forbidden_transport
+                identity = {"run_id": "123", "run_attempt": "1", field: value}
+                with self.assertRaisesRegex(ValueError, "run/attempt"):
+                    module.resolve_release_pr(
+                        transport, self.repo, repository=REPOSITORY, expected_base=self.B,
+                        action_pr_number=7, selection_sha=self.S, app=APP,
+                        required_contexts=REQUIRED, workflow_sha=NEW_R, **identity,
+                    )
+                self.assertEqual(transport.push_count, 0)
+
+    def test_invalid_run_identity_cannot_generate_self_rejected_history(self) -> None:
+        module = load_module()
+        cases = (("runId", ""), ("runId", "qa-run"), ("runAttempt", ""), ("runAttempt", "1.0"))
+
+        def forbidden_generation(*args, **kwargs):
+            raise AssertionError("canonical generation was reached before run identity validation")
+
+        module.OUTPUTS.reconcile = forbidden_generation
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                before_commits = git(self.repo, "rev-list", "--all", "--count")
+                with self.assertRaisesRegex(ValueError, "run/attempt"):
+                    self.generate(module, self.binding(**{field: value}))
+                self.assertEqual(git(self.repo, "rev-list", "--all", "--count"), before_commits)
+                self.assertEqual(self.transport.push_count, 0)
+                self.assertEqual(
+                    git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"), self.S,
+                )
+
+    def test_push_rejects_malformed_candidate_run_identity_before_transport(self) -> None:
+        module = load_module()
+        candidate = self.generate(module)
+
+        def forbidden_transport(*args, **kwargs):
+            raise AssertionError("transport was reached before candidate run identity validation")
+
+        for field, value in (("runId", ""), ("runId", "qa-run"), ("runAttempt", ""), ("runAttempt", "1.0")):
+            with self.subTest(field=field, value=value):
+                transport = FakeTransport(self.remote, self.pr)
+                transport.list_release_prs = forbidden_transport
+                transport.remote_sha = forbidden_transport
+                transport.push_exact = forbidden_transport
+                with self.assertRaisesRegex(ValueError, "run/attempt"):
+                    module.push_candidate(transport, self.repo, {**candidate, field: value})
+                self.assertEqual(transport.push_count, 0)
+                self.assertEqual(
+                    git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"), self.S,
+                )
+
     def test_strict_freshness_and_relevant_checks_are_required(self) -> None:
         module = load_module()
         self.transport.strict = False

@@ -23,6 +23,7 @@ GITHUB_EMAIL = "noreply@github.com"
 GITHUB_LOGIN = "web-flow"
 BINDING_SCHEMA = "inari.release-pr-binding.v2"
 SELECTION_PROOF_SCHEMA = "inari.release-pr-selection-proof.v1"
+CANONICAL_BRANCH = "release-please--branches--main"
 APP = {"appId": "5765894", "appSlug": "7k-hiroba-release-automation", "installationId": "182107532"}
 REPOSITORY = "7K-Hiroba/argocd"
 REQUIRED = {"validate / result", "chart / result"}
@@ -81,10 +82,11 @@ def load_module():
 
 
 class FakeTransport:
-    def __init__(self, remote: Path, pr: dict, *, strict: bool = True) -> None:
+    def __init__(self, remote: Path, pr: dict, *, strict: bool = True, repository: str = REPOSITORY) -> None:
         self.remote = remote
         self.pr = pr
         self.strict = strict
+        self.repository = repository
         self.before_push = None
         self.after_push = None
         self.push_count = 0
@@ -92,7 +94,7 @@ class FakeTransport:
         self.commit_proof_calls = []
 
     def list_release_prs(self, repository: str) -> list[dict]:
-        assert repository == REPOSITORY
+        assert repository == self.repository
         return [self.pr] if self.pr.get("state", "open") == "open" else []
 
     def rulesets(self, repository: str) -> list[dict]:
@@ -114,7 +116,7 @@ class FakeTransport:
             git(repo, "cat-file", "-e", sha + "^{commit}")
 
     def commit_proof(self, repository: str, sha: str) -> dict | None:
-        assert repository == REPOSITORY
+        assert repository == self.repository
         self.commit_proof_calls.append(sha)
         return self.commit_proofs.get(sha, api_commit(sha))
 
@@ -309,6 +311,7 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         mutations = [
             ("wrong-sha", ("sha",), "0" * 40),
             ("verified-false", ("verification", "verified"), False),
+            ("non-boolean-verified", ("verification", "verified"), 1),
             ("non-valid-reason", ("verification", "reason"), "unknown"),
             ("wrong-app-author-name", ("author", "name"), "forged[bot]"),
             ("wrong-app-author-email", ("author", "email"), APP_EMAIL),
@@ -334,6 +337,9 @@ class ReleasePRReconciliationTests(unittest.TestCase):
                 self.assert_generation_rejected_without_candidate(
                     module, self.binding(selectionProof=proof), "selection commit proof",
                 )
+        self.assert_generation_rejected_without_candidate(
+            module, self.binding(schema="inari.release-pr-binding.v1"), "v2 selection-proof schema",
+        )
 
     def test_resolve_rejects_missing_or_forged_api_proof_before_candidate(self) -> None:
         module = load_module()
@@ -529,6 +535,22 @@ class ReleasePRReconciliationTests(unittest.TestCase):
                 self.assertEqual(
                     git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"), self.S,
                 )
+
+    def test_commit_proof_uses_the_exact_github_commit_endpoint(self) -> None:
+        module = load_module()
+        transport = object.__new__(module.GitHubTransport)
+        calls = []
+
+        def api(path: str):
+            calls.append(path)
+            return api_commit(self.S)
+
+        transport.api = api
+        self.assertEqual(transport.commit_proof(REPOSITORY, self.S), api_commit(self.S))
+        self.assertEqual(calls, [f"repos/{REPOSITORY}/commits/{self.S}"])
+        with self.assertRaisesRegex(ValueError, "full 40-character"):
+            transport.commit_proof(REPOSITORY, self.S[:7])
+        self.assertEqual(len(calls), 1)
 
     def test_strict_freshness_and_relevant_checks_are_required(self) -> None:
         module = load_module()

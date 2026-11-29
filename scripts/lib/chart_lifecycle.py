@@ -3,22 +3,20 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
-import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from lib.chart_package import CANONICALIZATION_ALGORITHM, canonicalize_package, package_chart
 from lib.chart_testing import lifecycle_lane
 from lib.names import bounded_resource_name
 
@@ -43,38 +41,6 @@ def is_producer_fixture_root(root: Path) -> bool:
 
 def digest(path: Path) -> str:
     return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def canonicalize_package(source: Path, destination: Path) -> None:
-    """Normalize Helm's non-deterministic tar/gzip metadata without changing chart content."""
-    if source.resolve() == destination.resolve():
-        raise ValueError("canonical package input and output must differ")
-    with tarfile.open(source, "r:gz") as archive:
-        members = archive.getmembers()
-        if any(not (member.isfile() or member.isdir()) for member in members):
-            raise ValueError("chart package contains an unsupported non-regular member")
-        normalized = []
-        for member in sorted(members, key=lambda item: item.name):
-            path = Path(member.name)
-            if path.is_absolute() or ".." in path.parts:
-                raise ValueError("chart package contains an unsafe member path")
-            member.mtime = 0
-            member.uid = 0
-            member.gid = 0
-            member.uname = ""
-            member.gname = ""
-            member.pax_headers = {}
-            data = archive.extractfile(member).read() if member.isfile() else None
-            normalized.append((member, data))
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("wb") as output:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=output, compresslevel=9, mtime=0) as compressed:
-            with tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
-                for member, data in normalized:
-                    if data is None:
-                        archive.addfile(member)
-                    else:
-                        archive.addfile(member, io.BytesIO(data))
 
 
 def redact_manifest(path: Path) -> str:
@@ -133,7 +99,7 @@ def verify_generation_provenance(
     expected_generator = {
         "helmVersion": str(helm["version"]), "helmArchiveSha256": str(helm["sha256"]),
         "sourceFileMtimes": "unix-epoch",
-        "archiveCanonicalization": "sorted members, normalized tar metadata, zero gzip mtime",
+        "archiveCanonicalization": CANONICALIZATION_ALGORITHM,
     }
     for key, expected in expected_generator.items():
         if generator.get(key) != expected:
@@ -193,18 +159,12 @@ def preflight(
     )
 
     copied = work / "reproducible" / chart_dir.name
-    destination = work / "reproducible-package"
     shutil.copytree(chart_dir, copied)
-    destination.mkdir(parents=True)
     for path in copied.rglob("*"):
         if path.is_file():
             os.utime(path, (0, 0))
-    subprocess.run(["helm", "package", str(copied), "--destination", str(destination)], check=True, capture_output=True)
-    expected = destination / f"{chart_name}-{chart_version}.tgz"
-    if not expected.is_file():
-        raise ValueError("reproducible current chart package is missing")
     canonical = work / "canonical-current.tgz"
-    canonicalize_package(expected, canonical)
+    package_chart(copied, canonical, Path("helm"))
     if canonical.read_bytes() != (root / upgrade["currentPackage"]).read_bytes():
         raise ValueError("current package is not the reproducible package of reviewed chart source")
     return {"chartName": chart_name, "previous": previous, "current": current}

@@ -285,6 +285,17 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertNotIn("restore-keys", text)
                 self.assertNotIn("helm/kind-action", text)
 
+    def test_chart_release_uses_pinned_helm_and_canonical_package_cli(self) -> None:
+        script = (ROOT / "scripts/release-chart.sh").read_text()
+        self.assertIn("scripts/package-chart.py", script)
+        self.assertNotIn("helm package ", script)
+        workflow = (WORKFLOWS / "release-chart.yml").read_text()
+        self.assertNotIn("azure/setup-helm", workflow)
+        self.assertIn("install-ci-tools.sh helm crane", workflow)
+        library = (WORKFLOWS / "library-ci.yml").read_text()
+        self.assertIn("install-ci-tools.sh shellcheck helm", library)
+        self.assertIn("HIROBA_REQUIRE_CROSS_FILESYSTEM", library)
+
     def test_chart_install_uses_validated_consumer_declarations(self) -> None:
         chart = (WORKFLOWS / "ci-chart.yml").read_text() + (ROOT / "scripts/run-chart-tests.sh").read_text()
         self.assertIn("scripts/chart-test-config.py", chart)

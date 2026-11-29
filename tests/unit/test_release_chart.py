@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,9 +17,36 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/release-chart.sh"
-PACKAGE_CONTENT = b"deterministic chart package"
+def chart_archive(*, canonical: bool, other: bool = False, version: str = "0.1.0") -> bytes:
+    entries = {
+        "example/Chart.yaml": f"apiVersion: v2\nname: example\nversion: {version}\n".encode(),
+        "example/values.yaml": b"replicas: 2\n" if other else b"replicas: 1\n",
+    }
+    output = io.BytesIO()
+    with gzip.GzipFile(
+        filename="" if canonical else "ambient.tgz", mode="wb", fileobj=output,
+        compresslevel=9 if canonical else 6, mtime=0 if canonical else 123456,
+    ) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            for index, name in enumerate(sorted(entries)):
+                data = entries[name]
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                member.mtime = 0 if canonical else 1000 + index
+                member.mode = 0o644 if canonical else 0o600
+                member.uid = 0 if canonical else 1000
+                member.gid = 0 if canonical else 2000
+                member.uname = "" if canonical else "ambient"
+                member.gname = "" if canonical else "ambient"
+                archive.addfile(member, io.BytesIO(data))
+    return output.getvalue()
+
+
+PACKAGE_CONTENT = chart_archive(canonical=True)
+RAW_PACKAGE_CONTENT = chart_archive(canonical=False)
+OTHER_CONTENT = chart_archive(canonical=True, other=True)
+RAW_OTHER_CONTENT = chart_archive(canonical=False, other=True)
 CONFIG_CONTENT = b"{}"
-OTHER_CONTENT = b"different chart package"
 CONTENT_MEDIA = "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
 MANIFEST_MEDIA = "application/vnd.oci.image.manifest.v1+json"
 INDEX_MEDIA = "application/vnd.oci.image.index.v1+json"
@@ -83,17 +114,60 @@ set -e
 echo helm \"$@\" >> \"$CALL_LOG\"
 case \"$1\" in
   package)
-    mkdir -p \"$4\"
-    version=$($HIROBA_PYTHON -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["version"])' \"$2/Chart.yaml\")
-    mtime=$(stat -c %Y \"$2/Chart.yaml\")
-    if [[ -n \"$CHART_CAPTURE\" ]]; then cp \"$2/Chart.yaml\" \"$CHART_CAPTURE\"; fi
-    printf '%s' \"$version\" > \"$CHART_VERSION_STATE\"
-    if [[ -f \"$CHART_MTIME_STATE\" ]] && [[ \"$(cat \"$CHART_MTIME_STATE\")\" != \"$mtime\" ]]; then
-      cp \"$OTHER_PACKAGE_SOURCE\" \"$4/example-$version.tgz\"
-    else
-      cp \"$PACKAGE_SOURCE\" \"$4/example-$version.tgz\"
+    mkdir -p "$4"
+    version=$($HIROBA_PYTHON -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["version"])' "$2/Chart.yaml")
+    mtime=$(stat -c %Y "$2/Chart.yaml")
+    if [[ -n "$CHART_CAPTURE" ]]; then cp "$2/Chart.yaml" "$CHART_CAPTURE"; fi
+    printf '%s' "$version" > "$CHART_VERSION_STATE"
+    template=$PACKAGE_SOURCE
+    if [[ -f "$CHART_MTIME_STATE" ]] && [[ "$(cat "$CHART_MTIME_STATE")" != "$mtime" ]]; then
+      template=$OTHER_PACKAGE_SOURCE
     fi
-    printf '%s' \"$mtime\" > \"$CHART_MTIME_STATE\"
+    "$HIROBA_PYTHON" - "$2" "$4/example-$version.tgz" "$template" <<'PY'
+import gzip
+import io
+import os
+from pathlib import Path
+import sys
+import tarfile
+import yaml
+
+chart = Path(sys.argv[1])
+output = Path(sys.argv[2])
+other = Path(sys.argv[3]) == Path(os.environ["OTHER_PACKAGE_SOURCE"])
+metadata = yaml.safe_load((chart / "Chart.yaml").read_text())
+name = metadata["name"]
+entries = {
+    f"{name}/Chart.yaml": (chart / "Chart.yaml").read_bytes(),
+    f"{name}/values.yaml": b"replicas: 2\\n" if other else b"replicas: 1\\n",
+}
+with output.open("wb") as stream:
+    with gzip.GzipFile(filename="ambient.tgz", mode="wb", fileobj=stream, compresslevel=6, mtime=123456) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            for index, member_name in enumerate(sorted(entries, reverse=os.environ.get("RAW_REVERSE") == "1")):
+                data = entries[member_name]
+                member = tarfile.TarInfo(member_name)
+                member.size = len(data)
+                member.mtime = 1000 + index
+                member.mode = 0o600
+                member.uid = 1000
+                member.gid = 2000
+                member.uname = "ambient"
+                member.gname = "ambient"
+                archive.addfile(member, io.BytesIO(data))
+PY
+    printf '%s' "$mtime" > "$CHART_MTIME_STATE"
+    ;;
+  show)
+    "$HIROBA_PYTHON" - "$3" <<'PY'
+import sys
+import tarfile
+import yaml
+
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    member = next(item for item in archive.getmembers() if item.name.count("/") == 1 and item.name.endswith("/Chart.yaml"))
+    print(yaml.safe_dump(yaml.safe_load(archive.extractfile(member).read()), sort_keys=False), end="")
+PY
     ;;
   push)
     printf '%s' \"$FAKE_DIGEST\" > \"$STATE\"
@@ -127,9 +201,9 @@ fi
         crane.chmod(0o755)
         helm.chmod(0o755)
         oras.chmod(0o755)
-        self.package.write_bytes(PACKAGE_CONTENT)
+        self.package.write_bytes(RAW_PACKAGE_CONTENT)
         self.other_package = self.root / "other-package.tgz"
-        self.other_package.write_bytes(OTHER_CONTENT)
+        self.other_package.write_bytes(RAW_OTHER_CONTENT)
         self.env = {
             **os.environ,
             "PATH": str(self.bin) + ":" + os.environ["PATH"],
@@ -144,7 +218,7 @@ fi
             "TAMPER": "",
             "CHART_CAPTURE": "",
             "CHART_VERSION_STATE": str(self.root / "chart-version"),
-            "HIROBA_PYTHON": str(ROOT / ".venv/bin/python"),
+            "HIROBA_PYTHON": sys.executable,
             "GHCR_ACTOR": "octocat",
             "GHCR_TOKEN": "secret-token",
         }
@@ -152,12 +226,17 @@ fi
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def write_layout(self, mode: str = "default", document_media_type: str | None = None) -> None:
+    def write_layout(
+        self, mode: str = "default", document_media_type: str | None = None,
+        package_content: bytes = PACKAGE_CONTENT,
+    ) -> None:
+        content_digest = hashlib.sha256(package_content).hexdigest()
+        content_layer = {"mediaType": CONTENT_MEDIA, "digest": "sha256:" + content_digest, "size": len(package_content)}
         other_layer = {"mediaType": CONTENT_MEDIA, "digest": "sha256:" + OTHER_DIGEST, "size": len(OTHER_CONTENT)}
         layers = {
-            "default": [CONTENT_LAYER],
-            "missing": [dict(CONTENT_LAYER, mediaType="application/octet-stream")],
-            "ambiguous": [CONTENT_LAYER, other_layer],
+            "default": [content_layer],
+            "missing": [dict(content_layer, mediaType="application/octet-stream")],
+            "ambiguous": [content_layer, other_layer],
         }[mode]
         self.manifest = chart_manifest(layers, document_media_type)
         self.digest = "sha256:" + hashlib.sha256(self.manifest).hexdigest()
@@ -172,7 +251,7 @@ fi
             }).encode(),
             "blobs/sha256/" + self.digest.removeprefix("sha256:"): self.manifest,
             "blobs/sha256/" + CONFIG_DIGEST: CONFIG_CONTENT,
-            "blobs/sha256/" + CONTENT_DIGEST: PACKAGE_CONTENT,
+            "blobs/sha256/" + content_digest: package_content,
             "blobs/sha256/" + OTHER_DIGEST: OTHER_CONTENT,
         }
         for name, data in files.items():
@@ -181,6 +260,7 @@ fi
             path.write_bytes(data)
         if hasattr(self, "env"):
             self.env["FAKE_DIGEST"] = self.digest
+            self.env["CONTENT_DIGEST"] = content_digest
 
     def run_chart(self, repair: bool = False, channel: str = "") -> subprocess.CompletedProcess[str]:
         args = ["bash", str(SCRIPT), "--root", str(self.root), "--chart", "example", "--version", "0.1.0", "--repository-base", "ghcr.io/7k-hiroba/app/charts", "--source-sha", "f" * 40, "--output", str(self.root / "artifact.json"), "--channel", channel]
@@ -359,6 +439,17 @@ fi
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertEqual(json.loads((self.root / "artifact.json").read_text())["digest"], expected)
 
+    def test_repeated_package_is_byte_identical_across_raw_tar_order(self) -> None:
+        first = self.run_chart()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        expected = json.loads((self.root / "artifact.json").read_text())["digest"]
+        self.state.unlink()
+        (self.root / "artifact.json").unlink()
+        self.env["RAW_REVERSE"] = "1"
+        second = self.run_chart()
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(json.loads((self.root / "artifact.json").read_text())["digest"], expected)
+
     def test_existing_identical_chart_is_reused(self) -> None:
         self.state.write_text(DIGEST)
         result = self.run_chart()
@@ -402,6 +493,8 @@ fi
         original = source_chart.read_bytes()
         capture = self.root / "packaged-Chart.yaml"
         self.env["CHART_CAPTURE"] = str(capture)
+        version = "0.2.0-0123456"
+        self.write_layout(package_content=chart_archive(canonical=True, version=version))
         result = subprocess.run([
             "bash", str(SCRIPT), "--root", str(self.root), "--chart", "example", "--version", "0.2.0-0123456",
             "--repository-base", "ghcr.io/7k-hiroba/app/charts", "--source-sha", "f" * 40,

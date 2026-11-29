@@ -5,7 +5,9 @@ VERSION=$(helm show chart "$HIROBA_STACK_ROOT/$CHART" | awk '/^version:/ {print 
 PREVIOUS="$VERSION-ci.0"
 mkdir -p "$HIROBA_STACK_WORK/previous"
 python3 "$HIROBA_WORKFLOW_ROOT/scripts/prepare-chart.py" --chart "$HIROBA_STACK_ROOT/$CHART"
-helm package "$HIROBA_STACK_ROOT/$CHART" --version "$PREVIOUS" --destination "$HIROBA_STACK_WORK/previous" >/dev/null
+python3 "$HIROBA_WORKFLOW_ROOT/scripts/package-chart.py" \
+  --chart "$HIROBA_STACK_ROOT/$CHART" --output "$HIROBA_STACK_WORK/previous/workflows-scaffold-$PREVIOUS.tgz" \
+  --helm "$(command -v helm)" --version "$PREVIOUS" >/dev/null
 PACKAGE="$HIROBA_STACK_WORK/previous/workflows-scaffold-$PREVIOUS.tgz"
 DIGEST=$(sha256sum "$PACKAGE" | awk '{print $1}')
 python3 "$HIROBA_WORKFLOW_ROOT/scripts/chart-test-config.py" --root "$HIROBA_STACK_ROOT" --chart "$CHART" > "$HIROBA_STACK_WORK/chart-test.json"

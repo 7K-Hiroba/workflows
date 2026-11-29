@@ -1,6 +1,6 @@
 {
   "generator": {
-    "archiveCanonicalization": "sorted members, normalized tar metadata, zero gzip mtime",
+    "archiveCanonicalization": "inari.chart-archive.v1",
     "command": "scripts/generate-chart-lifecycle.py --root <consumer> --chart <chart> --workflow-sha <immutable-R>",
     "helmArchiveSha256": "ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd",
     "helmVersion": "3.17.3",

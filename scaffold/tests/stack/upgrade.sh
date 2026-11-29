@@ -3,7 +3,9 @@ set -euo pipefail
 CHART=charts/workflows-scaffold
 VERSION=$(helm show chart "$HIROBA_STACK_ROOT/$CHART" | awk '/^version:/ {print $2}')
 mkdir -p "$HIROBA_STACK_WORK/current"
-helm package "$HIROBA_STACK_ROOT/$CHART" --version "$VERSION" --destination "$HIROBA_STACK_WORK/current" >/dev/null
+python3 "$HIROBA_WORKFLOW_ROOT/scripts/package-chart.py" \
+  --chart "$HIROBA_STACK_ROOT/$CHART" --output "$HIROBA_STACK_WORK/current/workflows-scaffold-$VERSION.tgz" \
+  --helm "$(command -v helm)" --version "$VERSION" >/dev/null
 PACKAGE="$HIROBA_STACK_WORK/current/workflows-scaffold-$VERSION.tgz"
 DIGEST=$(sha256sum "$PACKAGE" | awk '{print $1}')
 helm upgrade --install workflows-scaffold "$PACKAGE" --namespace default \

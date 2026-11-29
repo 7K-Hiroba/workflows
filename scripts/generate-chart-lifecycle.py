@@ -18,7 +18,8 @@ from typing import Any
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.chart_lifecycle import canonicalize_package, is_producer_fixture_root  # noqa: E402
+from lib.chart_lifecycle import is_producer_fixture_root  # noqa: E402
+from lib.chart_package import CANONICALIZATION_ALGORITHM, chart_metadata, package_chart  # noqa: E402
 from lib.chart_testing import load as load_chart_test  # noqa: E402
 
 LIBRARY_ROOT = Path(__file__).resolve().parents[1]
@@ -30,23 +31,6 @@ PROVENANCE_SCHEMA = "inari.chart-lifecycle-fixture-provenance.v1"
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def chart_metadata(source: Path) -> dict[str, str]:
-    document = yaml.safe_load((source / "Chart.yaml").read_text(encoding="utf-8"))
-    if not isinstance(document, dict) or not document.get("name") or not document.get("version"):
-        raise ValueError(f"chart source has invalid name/version metadata: {source}")
-    return {"name": str(document["name"]), "version": str(document["version"])}
-
-
-def package_metadata(package: Path, helm: Path) -> dict[str, str]:
-    result = subprocess.run(
-        [str(helm), "show", "chart", str(package)], check=True, text=True, capture_output=True,
-    )
-    document = yaml.safe_load(result.stdout)
-    if not isinstance(document, dict) or not document.get("name") or not document.get("version"):
-        raise ValueError(f"chart package has invalid metadata: {package}")
-    return {"name": str(document["name"]), "version": str(document["version"])}
 
 
 def verify_no_symlinks(source: Path) -> None:
@@ -74,21 +58,9 @@ def package_source(source: Path, work: Path, helm: Path, label: str) -> tuple[by
         if path.is_file():
             os.utime(path, (0, 0))
     metadata = chart_metadata(copied)
-    destination = work / label / "package"
-    destination.mkdir(parents=True)
-    subprocess.run(
-        [str(helm), "package", str(copied), "--destination", str(destination)],
-        check=True, text=True, capture_output=True,
-    )
-    raw = destination / f"{metadata['name']}-{metadata['version']}.tgz"
-    if not raw.is_file():
-        raise ValueError(f"pinned Helm did not create expected {label} archive")
     canonical = work / label / "canonical.tgz"
-    canonicalize_package(raw, canonical)
-    packaged = package_metadata(canonical, helm)
-    if packaged != metadata:
-        raise ValueError(f"{label} archive metadata differs from its reviewed source")
-    return canonical.read_bytes(), packaged
+    package_chart(copied, canonical, helm)
+    return canonical.read_bytes(), metadata
 
 
 def validate_output_paths(root: Path, declaration: dict[str, Any]) -> None:
@@ -176,7 +148,7 @@ def generate_outputs(
         "helmVersion": expected_version,
         "helmArchiveSha256": expected_archive,
         "sourceFileMtimes": "unix-epoch",
-        "archiveCanonicalization": "sorted members, normalized tar metadata, zero gzip mtime",
+        "archiveCanonicalization": CANONICALIZATION_ALGORITHM,
         "command": "scripts/generate-chart-lifecycle.py --root <consumer> --chart <chart> --workflow-sha <immutable-R>",
     }
     if scope == "external-consumer":
@@ -216,6 +188,68 @@ def generate_twice(root: Path, chart: str, **kwargs: Any) -> dict[str, bytes]:
     return first
 
 
+def _publish_outputs(root: Path, outputs: dict[str, bytes]) -> None:
+    """Stage every output and restore all published files if any replacement fails."""
+    if not outputs:
+        raise ValueError("canonical lifecycle generation has no declared outputs")
+    paths = {relative: root / relative for relative in sorted(outputs)}
+    parents = {path.parent for path in paths.values()}
+    if len(parents) != 1:
+        raise ValueError("canonical lifecycle outputs must share one fixture directory")
+    parent = next(iter(parents))
+    if not parent.is_dir():
+        raise ValueError(f"canonical lifecycle output directory is missing: {parent}")
+    for relative, path in paths.items():
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"generated output must be a regular non-symlink file: {relative}")
+
+    changed = [
+        relative for relative, content in sorted(outputs.items())
+        if not paths[relative].is_file() or paths[relative].read_bytes() != content
+    ]
+    if not changed:
+        return
+
+    with tempfile.TemporaryDirectory(prefix=".hiroba-chart-lifecycle-", dir=parent) as temporary:
+        stage = Path(temporary)
+        staged = {}
+        for index, (relative, content) in enumerate(sorted(outputs.items())):
+            candidate = stage / f"new-{index}"
+            candidate.write_bytes(content)
+            candidate.chmod(0o644)
+            staged[relative] = candidate
+
+        backups: dict[str, Path | None] = {}
+        for index, relative in enumerate(changed):
+            path = paths[relative]
+            backup = stage / f"old-{index}"
+            if path.is_file():
+                shutil.copy2(path, backup)
+                backups[relative] = backup
+            else:
+                backups[relative] = None
+
+        published: list[str] = []
+        try:
+            for relative in changed:
+                os.replace(staged[relative], paths[relative])
+                published.append(relative)
+        except OSError as error:
+            rollback_errors = []
+            for relative in reversed(published):
+                try:
+                    backup = backups[relative]
+                    if backup is None:
+                        paths[relative].unlink(missing_ok=True)
+                    else:
+                        os.replace(backup, paths[relative])
+                except OSError as rollback_error:
+                    rollback_errors.append(f"{relative}: {rollback_error}")
+            if rollback_errors:
+                raise OSError("canonical lifecycle rollback failed: " + "; ".join(rollback_errors)) from error
+            raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -239,16 +273,13 @@ def main() -> int:
             producer_fixture=args.producer_fixture,
         )
         errors = []
-        for relative, content in sorted(outputs.items()):
-            path = root / relative
-            if args.check:
+        if args.check:
+            for relative, content in sorted(outputs.items()):
+                path = root / relative
                 if not path.is_file() or path.read_bytes() != content:
                     errors.append(f"{relative} is out of date; run the canonical chart lifecycle generator")
-                continue
-            if path.is_file() and path.read_bytes() == content:
-                continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
+        else:
+            _publish_outputs(root, outputs)
         if errors:
             for error in errors:
                 print(f"::error::{error}", file=sys.stderr)

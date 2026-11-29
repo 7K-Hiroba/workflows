@@ -33,10 +33,24 @@ class ChartLifecycleFixtureTests(unittest.TestCase):
         })
         provenance = json.loads((FIXTURE / "provenance.json").read_text())
         self.assertEqual(provenance["generator"].get("scope"), "producer-test-fixture")
+        self.assertEqual(provenance["generator"].get("archiveCanonicalization"), "inari.chart-archive.v1")
         self.assertNotIn("workflowSha", provenance["generator"])
         script = (FIXTURE / "generate.sh").read_text()
         self.assertIn("generate-chart-lifecycle.py", script)
         self.assertIn("--producer-fixture", script)
+
+    def test_committed_archives_use_canonical_order_and_metadata(self) -> None:
+        for name in ("previous.tgz", "current.tgz"):
+            package = FIXTURE / name
+            self.assertEqual(package.read_bytes()[:10], bytes.fromhex("1f8b08000000000002ff"))
+            with tarfile.open(package, "r:gz") as archive:
+                members = archive.getmembers()
+                self.assertEqual([member.name for member in members], sorted(member.name for member in members))
+                for member in members:
+                    self.assertTrue(member.isfile())
+                    self.assertEqual(member.mtime, 0)
+                    self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, "", ""))
+                    self.assertIn(member.mode, (0o644, 0o755))
 
     def test_reviewed_fixture_archives_have_exact_provenance_and_distinct_content(self) -> None:
         provenance = json.loads((FIXTURE / "provenance.json").read_text())

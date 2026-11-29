@@ -188,6 +188,68 @@ def generate_twice(root: Path, chart: str, **kwargs: Any) -> dict[str, bytes]:
     return first
 
 
+def _publish_outputs(root: Path, outputs: dict[str, bytes]) -> None:
+    """Stage every output and restore all published files if any replacement fails."""
+    if not outputs:
+        raise ValueError("canonical lifecycle generation has no declared outputs")
+    paths = {relative: root / relative for relative in sorted(outputs)}
+    parents = {path.parent for path in paths.values()}
+    if len(parents) != 1:
+        raise ValueError("canonical lifecycle outputs must share one fixture directory")
+    parent = next(iter(parents))
+    if not parent.is_dir():
+        raise ValueError(f"canonical lifecycle output directory is missing: {parent}")
+    for relative, path in paths.items():
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"generated output must be a regular non-symlink file: {relative}")
+
+    changed = [
+        relative for relative, content in sorted(outputs.items())
+        if not paths[relative].is_file() or paths[relative].read_bytes() != content
+    ]
+    if not changed:
+        return
+
+    with tempfile.TemporaryDirectory(prefix=".hiroba-chart-lifecycle-", dir=parent) as temporary:
+        stage = Path(temporary)
+        staged = {}
+        for index, (relative, content) in enumerate(sorted(outputs.items())):
+            candidate = stage / f"new-{index}"
+            candidate.write_bytes(content)
+            candidate.chmod(0o644)
+            staged[relative] = candidate
+
+        backups: dict[str, Path | None] = {}
+        for index, relative in enumerate(changed):
+            path = paths[relative]
+            backup = stage / f"old-{index}"
+            if path.is_file():
+                shutil.copy2(path, backup)
+                backups[relative] = backup
+            else:
+                backups[relative] = None
+
+        published: list[str] = []
+        try:
+            for relative in changed:
+                os.replace(staged[relative], paths[relative])
+                published.append(relative)
+        except OSError as error:
+            rollback_errors = []
+            for relative in reversed(published):
+                try:
+                    backup = backups[relative]
+                    if backup is None:
+                        paths[relative].unlink(missing_ok=True)
+                    else:
+                        os.replace(backup, paths[relative])
+                except OSError as rollback_error:
+                    rollback_errors.append(f"{relative}: {rollback_error}")
+            if rollback_errors:
+                raise OSError("canonical lifecycle rollback failed: " + "; ".join(rollback_errors)) from error
+            raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -211,16 +273,13 @@ def main() -> int:
             producer_fixture=args.producer_fixture,
         )
         errors = []
-        for relative, content in sorted(outputs.items()):
-            path = root / relative
-            if args.check:
+        if args.check:
+            for relative, content in sorted(outputs.items()):
+                path = root / relative
                 if not path.is_file() or path.read_bytes() != content:
                     errors.append(f"{relative} is out of date; run the canonical chart lifecycle generator")
-                continue
-            if path.is_file() and path.read_bytes() == content:
-                continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
+        else:
+            _publish_outputs(root, outputs)
         if errors:
             for error in errors:
                 print(f"::error::{error}", file=sys.stderr)

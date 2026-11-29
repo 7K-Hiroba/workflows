@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -108,6 +110,13 @@ exec "$REAL_HELM" "$@"
             for path in self.root.rglob("*") if path.is_file()
         }
 
+    def generator_module(self):
+        specification = importlib.util.spec_from_file_location("chart_lifecycle_generator", SCRIPT)
+        assert specification is not None and specification.loader is not None
+        module = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(module)
+        return module
+
     def chart_metadata(self, package: str) -> dict:
         with tarfile.open(self.fixture / package, "r:gz") as archive:
             member = next(item for item in archive.getmembers() if item.name.endswith("/Chart.yaml"))
@@ -181,6 +190,100 @@ exec "$REAL_HELM" "$@"
         result = self.run_generator("--workflow-sha", NEW_R, "--check")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.tree_bytes(), before)
+
+    def test_provenance_directory_failure_preserves_existing_packages(self) -> None:
+        initial = self.generate()
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        outputs = {name: self.fixture / name for name in ("previous.tgz", "current.tgz")}
+        before = {
+            name: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns, path.stat().st_size)
+            for name, path in outputs.items()
+        }
+        current_chart = self.chart / "Chart.yaml"
+        previous_chart = self.previous / "Chart.yaml"
+        current_chart.write_text(current_chart.read_text().replace("0.1.0", "0.1.1"))
+        previous_chart.write_text(previous_chart.read_text().replace("0.0.9", "0.0.10"))
+        provenance = self.fixture / "provenance.json"
+        provenance.unlink()
+        provenance.mkdir()
+
+        result = self.generate()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(provenance.is_dir())
+        for name, path in outputs.items():
+            self.assertEqual(
+                (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns, path.stat().st_size),
+                before[name],
+                name,
+            )
+        self.assertEqual(list(self.fixture.glob(".hiroba-chart-lifecycle-*")), [])
+
+    def test_replacement_failure_at_each_output_rolls_back_all_outputs(self) -> None:
+        generator = self.generator_module()
+        replacements = {
+            "current.tgz": b"new-current",
+            "previous.tgz": b"new-previous",
+            "provenance.json": b"new-provenance",
+        }
+        for target_name in sorted(replacements):
+            with self.subTest(target=target_name):
+                root = self.base / f"rollback-{target_name}"
+                parent = root / "tests/chart-lifecycle/example"
+                parent.mkdir(parents=True)
+                paths = {name: parent / name for name in replacements}
+                originals = {name: f"original-{name}".encode() for name in replacements}
+                for name, path in paths.items():
+                    path.write_bytes(originals[name])
+                declared = {str(paths[name].relative_to(root)): content for name, content in replacements.items()}
+                real_replace = os.replace
+                failed = False
+
+                def fail_once(source, destination):
+                    nonlocal failed
+                    if Path(destination) == paths[target_name] and not failed:
+                        failed = True
+                        raise OSError("injected publication failure")
+                    real_replace(source, destination)
+
+                with mock.patch.object(generator.os, "replace", side_effect=fail_once):
+                    with self.assertRaisesRegex(OSError, "injected publication failure"):
+                        generator._publish_outputs(root, declared)
+                self.assertTrue(failed)
+                for name, path in paths.items():
+                    self.assertEqual(path.read_bytes(), originals[name], name)
+                self.assertEqual(list(parent.glob(".hiroba-chart-lifecycle-*")), [])
+
+    def test_replacement_failure_removes_newly_created_outputs(self) -> None:
+        generator = self.generator_module()
+        root = self.base / "rollback-new-outputs"
+        parent = root / "tests/chart-lifecycle/example"
+        parent.mkdir(parents=True)
+        provenance = parent / "provenance.json"
+        provenance.write_bytes(b"original-provenance")
+        declared = {
+            "tests/chart-lifecycle/example/current.tgz": b"new-current",
+            "tests/chart-lifecycle/example/previous.tgz": b"new-previous",
+            "tests/chart-lifecycle/example/provenance.json": b"new-provenance",
+        }
+        real_replace = os.replace
+        failed = False
+
+        def fail_provenance(source, destination):
+            nonlocal failed
+            if Path(destination) == provenance and not failed:
+                failed = True
+                raise OSError("injected publication failure")
+            real_replace(source, destination)
+
+        with mock.patch.object(generator.os, "replace", side_effect=fail_provenance):
+            with self.assertRaisesRegex(OSError, "injected publication failure"):
+                generator._publish_outputs(root, declared)
+        self.assertTrue(failed)
+        self.assertFalse((parent / "current.tgz").exists())
+        self.assertFalse((parent / "previous.tgz").exists())
+        self.assertEqual(provenance.read_bytes(), b"original-provenance")
+        self.assertEqual(list(parent.glob(".hiroba-chart-lifecycle-*")), [])
 
     def test_ci_preflight_shares_declarative_provenance_verification(self) -> None:
         self.assertEqual(self.generate().returncode, 0)

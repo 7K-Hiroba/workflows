@@ -30,16 +30,22 @@ A stack-covered chart cannot declare this separate lane: the runner fails rather
 
 ## Reproducible packages and provenance
 
-Package only reviewed local chart source with the checksum-verified Helm version in `pins/stack-testing.json`. Helm writes package-time tar metadata, so source mtime normalization alone is insufficient. After `helm package`, canonicalize the archive with the shared helper:
+Package prepared, reviewed local chart source with the checksum-verified Helm version in `pins/stack-testing.json` and the shared canonical CLI:
 
 ```sh
-PYTHONPATH=<workflow-root>/scripts python3 -m lib.chart_lifecycle canonicalize-package \
-  --input <raw-helm-package.tgz> --output <deterministic-package.tgz>
+python3 <workflow-root>/scripts/package-chart.py \
+  --chart <prepared-chart-directory> \
+  --output <deterministic-package.tgz> \
+  --helm <checksum-verified-pinned-helm>
 ```
 
-Canonicalization sorts members, normalizes tar ownership/mtime/PAX metadata, and sets the gzip timestamp to zero without changing chart content. Keep previous source available for review and never download a prebuilt previous/current fixture. Two independent generations must produce identical bytes.
+The adapter runs Helm in an isolated raw-output directory and emits only the canonical archive. Algorithm `inari.chart-archive.v1` reconstructs fresh regular-file `TarInfo` entries in sorted POSIX-path order, with directories implicit, `mtime=0`, `uid/gid=0`, empty `uname/gname`, no caller-controlled PAX metadata, and modes normalized to `0644` or `0755` according to executable intent. Gzip uses deflate level 9, zero mtime, no source filename or optional metadata, and a verified fixed header. Absolute/traversal/ambiguous paths, duplicate members, multiple chart roots, non-regular members, invalid root metadata, and output metadata drift fail closed. Logical chart paths and file bytes are preserved; an explicit existing `--version` override remains Helm-owned and never mutates repository source.
 
-The canonical `scripts/generate-chart-lifecycle.py` copies reviewed previous and final current source to independent temporary directories, verifies locked `Chart.yaml`/`Chart.lock` stability, packages with checksum-verified pinned Helm, canonicalizes both archives, reopens their metadata, and repeats the complete generation. It writes only the declared previous/current packages and provenance. Consumer `generate.sh` is only an unprivileged wrapper and is never executed by the credentialed producer workflow.
+The compatibility `python3 -m lib.chart_lifecycle canonicalize-package` command delegates to the same implementation for an existing raw archive. Canonical output is written atomically only when bytes differ. A second identical generation leaves its inode and mtime untouched; `package-chart.py --check` validates current bytes without writing and fails on stale or missing output.
+
+Source mtime normalization alone is not reproducibility evidence. Independent runs must vary creation order and temporary roots, exercise the required filesystem matrix, and compare both logical per-file content and exact archive SHA-256. Keep previous source available for review and never download a prebuilt previous/current fixture. An existing OCI digest verifies downstream identity but never substitutes for repeated-build byte equality.
+
+The canonical `scripts/generate-chart-lifecycle.py` copies reviewed previous and final current source to independent temporary directories, verifies locked `Chart.yaml`/`Chart.lock` stability, uses the shared package adapter with checksum-verified pinned Helm, reopens archive metadata, and repeats the complete generation. It writes only the declared previous/current packages and provenance. Consumer `generate.sh` is only an unprivileged wrapper and is never executed by the credentialed producer workflow.
 
 Regenerate the non-plugin producer fixture from the workflows root after installing the pinned tools:
 
@@ -99,7 +105,7 @@ Coordinated releases download the actual per-chart artifacts. Standalone chart r
 
 ## Verification and limits
 
-Run `make test-chart-contract` for focused control-flow, schema, provenance, and evidence tests, then the complete local suite. Stubbed tests are not real kind evidence; inspect the hosted non-plugin run for actual lifecycle execution and cleanup. See `docs/evidence/local-kind-limitation.md`.
+Run `make test-chart-package` for independent-build, canonical metadata, no-write, and cross-filesystem checks, then `make test-chart-contract` for focused control-flow, schema, provenance, and evidence tests. Built-in QA runs the complete local/hosted matrix. Stubbed tests are not real kind evidence; inspect the hosted non-plugin run for actual lifecycle execution and cleanup. See `docs/evidence/local-kind-limitation.md`.
 
 This lane never claims upstream functional E2E, deployed/stage/prod readiness, or production approval. Stable consumer publication and ArgoCD adoption remain separate gated tasks.
 

@@ -8,6 +8,7 @@ import os
 import subprocess
 import tarfile
 import tempfile
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -31,9 +32,15 @@ def _member_name(member: tarfile.TarInfo) -> str:
 @contextmanager
 def _open_archive(source: Path) -> Iterator[tarfile.TarFile]:
     try:
-        with tarfile.open(source, "r:gz") as archive:
+        decompressor = zlib.decompressobj(wbits=31)
+        uncompressed = decompressor.decompress(source.read_bytes()) + decompressor.flush()
+        if not decompressor.eof:
+            raise ValueError(f"chart package has an incomplete gzip stream: {source}")
+        if decompressor.unused_data:
+            raise ValueError(f"chart package has trailing or additional gzip data: {source}")
+        with tarfile.open(fileobj=io.BytesIO(uncompressed), mode="r:") as archive:
             yield archive
-    except (tarfile.TarError, EOFError) as error:
+    except (tarfile.TarError, EOFError, zlib.error) as error:
         raise ValueError(f"chart package is not valid tar/gzip: {source}") from error
 
 

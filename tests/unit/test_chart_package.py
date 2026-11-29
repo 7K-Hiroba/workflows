@@ -159,6 +159,33 @@ class ChartPackageTests(unittest.TestCase):
             canonicalize_package(raw, output)
         self.assertEqual(output.read_bytes(), b"known-good")
 
+    def test_invalid_gzip_streams_preserve_output_and_leave_no_residue(self) -> None:
+        valid = self.root / "valid.tgz"
+        self.raw_package(valid)
+        content = valid.read_bytes()
+        cases = {
+            "truncated-trailer": content[:-8],
+            "bad-crc": content[:-8] + bytes([content[-8] ^ 1]) + content[-7:],
+            "bad-isize": content[:-4] + bytes([content[-4] ^ 1]) + content[-3:],
+            "trailing-data": content + b"not-a-gzip-member",
+            "additional-member": content + content,
+        }
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                raw = self.root / f"{label}.tgz"
+                output = self.root / f"{label}-protected.tgz"
+                raw.write_bytes(data)
+                output.write_bytes(b"known-good")
+                before = (output.read_bytes(), output.stat().st_ino, output.stat().st_mtime_ns, output.stat().st_size)
+                entries = {path.name for path in self.root.iterdir()}
+                with self.assertRaises(ValueError):
+                    canonicalize_package(raw, output)
+                self.assertEqual(
+                    (output.read_bytes(), output.stat().st_ino, output.stat().st_mtime_ns, output.stat().st_size),
+                    before,
+                )
+                self.assertEqual({path.name for path in self.root.iterdir()}, entries)
+
     def copy_chart(self, source: Path, destination: Path, *, reverse: bool, mode_offset: int = 0) -> None:
         destination.mkdir(parents=True)
         with os.scandir(source) as scanner:

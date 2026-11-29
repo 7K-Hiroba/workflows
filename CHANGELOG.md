@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.2.0](https://github.com/7K-Hiroba/workflows/compare/v2.1.2...v2.2.0) (2026-11-29)
+
+
+### Features
+
+* reconcile release-selected generated outputs on Release PRs ([#60](https://github.com/7K-Hiroba/workflows/issues/60)) ([ec1dad0](https://github.com/7K-Hiroba/workflows/commit/ec1dad0a80d4252919d5de327ae61379bb8da96a))
+
+
+### Bug Fixes
+
+* accept API-created signed Release PR selections via bound identity proof ([#63](https://github.com/7K-Hiroba/workflows/issues/63)) ([be7b7da](https://github.com/7K-Hiroba/workflows/commit/be7b7da3c7e4ad73a3ee004eeb8129774f6ecdde))
+* deterministic canonical Helm chart archive packaging ([#62](https://github.com/7K-Hiroba/workflows/issues/62)) ([98fa459](https://github.com/7K-Hiroba/workflows/commit/98fa4598a4292e076c33a5d13996a3e99f7ffdb5))
+
 ## [2.1.2](https://github.com/7K-Hiroba/workflows/compare/v2.1.1...v2.1.2) (2026-11-27)
 
 

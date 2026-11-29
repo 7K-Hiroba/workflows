@@ -529,9 +529,9 @@ def generator_options(binding: dict[str, Any]) -> dict[str, Any]:
 
 def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
     validate_app_identity(binding.get("app", {}))
-    if binding.get("tokenScope") != {"repository": binding.get("repository"), "permissions": TOKEN_PERMISSIONS}:
-        # Unit bindings predate transport-specific token metadata; construct the exact expected scope here.
-        binding = {**binding, "tokenScope": {"repository": binding["repository"], "permissions": TOKEN_PERMISSIONS}}
+    expected_token_scope = {"repository": binding.get("repository"), "permissions": TOKEN_PERMISSIONS}
+    if binding.get("tokenScope") != expected_token_scope:
+        raise ValueError("reconciliation token scope must exactly match the current repository and permissions")
     base, head = binding["baseSha"], binding["headSha"]
     _, _ = validate_head(repo, binding)
     workflow_sha = full_sha(binding.get("workflowSha"), "producer workflow SHA")

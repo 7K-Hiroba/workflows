@@ -145,6 +145,7 @@ class ReleasePRReconciliationTests(unittest.TestCase):
             "headRef": "release-please--branches--main", "headSha": self.S,
             "workflowSha": NEW_R, "runId": "123", "runAttempt": "1",
             "app": APP, "selectionSha": self.S,
+            "tokenScope": {"repository": REPOSITORY, "permissions": {"contents": "write", "pull-requests": "write"}},
         }
         value.update(overrides)
         return value
@@ -232,6 +233,11 @@ class ReleasePRReconciliationTests(unittest.TestCase):
             self.generate(module, self.binding(selectionSha=""))
         with self.assertRaisesRegex(ValueError, "installation"):
             self.resolve(module, app={**APP, "installationId": "wrong"})
+        with self.assertRaisesRegex(ValueError, "token scope"):
+            self.generate(module, self.binding(tokenScope={
+                "repository": REPOSITORY,
+                "permissions": {"contents": "write", "pull-requests": "write", "issues": "write"},
+            }))
 
     def test_strict_freshness_and_relevant_checks_are_required(self) -> None:
         module = load_module()

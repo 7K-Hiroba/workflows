@@ -153,6 +153,12 @@ EOF
         self.assertIn('helm upgrade --install kro "oci://$repository@$expected"', script)
         self.assertNotIn('--version "$version"', script)
 
+    def test_scaffold_stack_phases_use_canonical_chart_packages(self) -> None:
+        for name in ("install.sh", "upgrade.sh"):
+            script = (ROOT / "scaffold/tests/stack" / name).read_text()
+            self.assertIn("scripts/package-chart.py", script)
+            self.assertNotIn("helm package ", script)
+
     def test_workflow_and_installer_use_exact_cache_and_read_only_permissions(self) -> None:
         workflow_path = ROOT / ".github/workflows/test-stack.yml"
         self.assertTrue(workflow_path.is_file())

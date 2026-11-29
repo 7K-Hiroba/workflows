@@ -57,7 +57,8 @@ fi
 mkdir -p "$WORK/new"
 ${HIROBA_PYTHON:-python3} "$LIBRARY/scripts/prepare-chart.py" --chart "$CHART_DIR"
 find "$CHART_DIR" -type f -exec touch -d '@0' {} +
-helm package "$CHART_DIR" --destination "$WORK/new"
+${HIROBA_PYTHON:-python3} "$LIBRARY/scripts/package-chart.py" \
+  --chart "$CHART_DIR" --output "$WORK/new/$CHART-$VERSION.tgz" --helm "$(command -v helm)"
 PACKAGE="$WORK/new/$CHART-$VERSION.tgz"
 [[ -f "$PACKAGE" ]] || { echo "Helm package missing: $PACKAGE" >&2; exit 1; }
 REPOSITORY="$REPOSITORY_BASE/$CHART"

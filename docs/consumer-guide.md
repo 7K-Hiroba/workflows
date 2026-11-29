@@ -25,4 +25,12 @@ Run `scripts/sync-release-please-config.py --root <consumer>` after changing can
 
 A non-stack-covered chart may independently opt into the strict same-release install→upgrade declaration in `docs/chart-testing.md`. This does not require or permit stack reclassification, runtime-smoke substitution, an extra kind cluster, or an install-only consumer migration. Existing charts remain install-only until they deliberately add reviewed previous/current packages and targeted assertions.
 
+## Release PR generation and producer adoption
+
+Do not hand-edit `catalog.yaml`, `templates.yaml`, generated observability files, lifecycle archives, or their provenance on a Release PR. Release-please first selects every independent version; the producer then regenerates all declared outputs on that exact PR and ordinary required CI tests the final merge. Never supply `release-as`, a manual next version, linked versions, or a precomputed future output on main.
+
+Adoption of the reconciling producer is a reviewed, unchanged-version migration. Update every producer workflow pin to the same newly signed full commit SHA, add `upgrade.generation` to each opted chart, and run the canonical tools at the existing current versions. This may change only recognized generated outputs and external provenance from the old producer SHA to the exact new SHA; it must not change native versions, changelogs, or future selected output. Fresh complete validation and the real chart kind lifecycle must pass, and post-merge main must be zero-diff before a fresh Release PR is selected.
+
+The existing App is fixed to app ID `5765894`, slug `7k-hiroba-release-automation`, and installation ID `182107532`. Its token must name only the adopting repository and only `contents:write` plus `pull-requests:write`. Before enablement, re-read the consumer's active main ruleset and prove strict up-to-date checks with every relevant result context. ArgoCD ruleset `28104680` is the reviewed precondition evidence for ArgoCD only; no other consumer inherits it. No settings change, new App, secret inheritance, or test-lane publish permission is part of adoption.
+
 The scaffold is a contract fixture, not a trusted app. Do not register its CI artifacts as a source. Real deployment and environment verification are separate tasks.

@@ -14,12 +14,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: {path: consumer, ref: "${{ inputs.source-sha }}", fetch-depth: 0}
+        with: {path: consumer, ref: "${{ inputs.source-sha }}", fetch-depth: 0, persist-credentials: false}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: .hiroba/workflows
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with: {python-version: "3.11", cache: pip, cache-dependency-path: .hiroba/workflows/requirements-dev.txt}
       - name: Install validated Python dependencies
@@ -34,15 +35,28 @@ jobs:
           args=(--root "consumer/${{ inputs.root }}")
           if [[ -n "$REGISTRY" ]]; then args+=(--registry "$REGISTRY"); fi
           python3 .hiroba/workflows/scripts/validate-repository.py "${args[@]}"
-      - name: Check generated indexes
-        run: python3 .hiroba/workflows/scripts/build-indexes.py --root "consumer/${{ inputs.root }}" --check
-      - name: Check release-please metadata
-        run: python3 .hiroba/workflows/scripts/sync-release-please-config.py --root "consumer/${{ inputs.root }}" --check
-      - name: Check generated observability outputs
+      - name: Compute checksum-verified Helm cache key
+        id: tools-key
+        run: echo "key=$(.hiroba/workflows/scripts/install-ci-tools.sh --cache-key helm)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        id: tools-cache
+        with: {path: .hiroba-cache, key: "hiroba-validate-${{ steps.tools-key.outputs.key }}"}
+      - name: Install checksum-verified Helm
+        env: {HIROBA_CACHE_HIT: "${{ steps.tools-cache.outputs.cache-hit }}"}
+        run: .hiroba/workflows/scripts/install-ci-tools.sh helm
+      - name: Check complete generated-output inventory
+        env:
+          PRODUCER_REPOSITORY: "${{ github.repository }}"
+          CONSUMER_ROOT: "${{ inputs.root }}"
         run: |
-          if [[ -f "consumer/${{ inputs.root }}/observability/observability.yaml" ]]; then
-            python3 .hiroba/workflows/scripts/render-observability.py --root "consumer/${{ inputs.root }}" --check
+          set -euo pipefail
+          archive="$GITHUB_WORKSPACE/.hiroba-cache/helm-$(jq -r .tools.helm.sha256 .hiroba/workflows/pins/stack-testing.json).archive"
+          args=(--root "consumer/$CONSUMER_ROOT" --check)
+          if [[ "$PRODUCER_REPOSITORY" == 7K-Hiroba/workflows && "$CONSUMER_ROOT" == tests/fixtures/* ]]; then
+            args+=(--producer-fixture)
           fi
+          python3 .hiroba/workflows/scripts/reconcile-release-outputs.py "${args[@]}" \
+            --workflow-sha "${{ job.workflow_sha }}" --helm "${{ runner.temp }}/hiroba-bin/helm" --helm-archive "$archive"
   result:
     if: always()
     needs: [validate]

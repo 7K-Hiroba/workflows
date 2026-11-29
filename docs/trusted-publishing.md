@@ -15,6 +15,8 @@ Verification uses cosign, `gh attestation verify`, and `verify-test-evidence.py`
 
 No GHCR operation is performed during repository setup. The protected publish rehearsal and stable release require separate approvals.
 
+Release-selected reconciliation changes producer code and invalidates all prior qualification evidence. After the normal library Release PR selects and merges a version, designate that exact final main commit as new `R`; do not predict or force its version. Repeat post-merge zero-diff checks, all six sequential same-SHA fixture rehearsals, fresh Review/QA, and guarded signing at that same `R`. No v2.1.2 digest, signature, provenance, rehearsal, or QA evidence may be reused. Consumer provenance/receipts must name exact new `R`; only physically confined producer test fixtures omit the otherwise self-referential containing SHA while their actual run and evidence still bind `R`.
+
 ## Full-matrix rehearsal
 
 Run exactly one release graph per `workflow_dispatch`; artifact uploads and `artifact-*`/`channel-reconciliation` downloads are scoped to that run. Select the fixture through the validated `fixture` choice. Qualification requires **five full fixture graphs plus one standalone chart graph**, all sequential at the same reviewed merged main SHA. Wait for terminal success and inspect its exact source, signatures, provenance, signed test evidence, indexes/channels, and cleanup before preparing the next dispatch:

@@ -8,6 +8,14 @@ Rehearsal chart mode proves idempotent existing-digest reuse without a git tag. 
 
 Disable release workflows and remove App installation/repository access to contain a suspected compromise; preserve artifacts and evidence for investigation rather than deleting audit history.
 
+## Stale Release PRs and exact-base races
+
+A red or stale Release PR is evidence, not a hand-repair target. Do not merge it, rerun it unchanged, force-update its branch, or edit selected/generated files manually. After the corrected producer is signed and adopted, close the exact reviewed stale PR as superseded through the separately approved consumer maintenance process, preserve its commits and check artifacts, and let release-please create a fresh selection from actual history. Never force the old selected versions into the new PR.
+
+The reconciler accepts only the exact App-authored canonical branch and a verified selection/reconciliation ancestry. Human or unexplained head movement requires reviewed supersession; a clean generated diff cannot normalize it. If the base or head moves before push, the run aborts without a commit or overwrites nothing. If main moves immediately after push, retain the forward-only commit for audit, mark the receipt `base-moved-after-push`, and do not roll back or rewrite it. Strict required-check freshness makes that result ineligible for merge; a new base requires new selection/reconciliation and fresh exact-merge checks.
+
+Reconciliation receipts are non-deployable run artifacts. Green PR generation is not stable publication, admission, deployment, or deployed-readiness evidence. Chart-tag repair remains the separate existing-tag procedure above.
+
 ## Channel recovery evidence
 
 Only the post-index coordinator moves package, template, extension, UI, chart, smoke, and index channels. It validates every planned artifact and snapshots every destination before the first move. The `channel-reconciliation` artifact records `completed`, `blocked`, `rolled-back`, or `reconciliation-required`; finalization and edge Git tagging remain blocked unless coordination completes.

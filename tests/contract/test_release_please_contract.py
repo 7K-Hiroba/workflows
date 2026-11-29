@@ -191,7 +191,8 @@ def add_chart_lifecycle(root: Path, chart_path: str) -> None:
 
 def run_inventory(root: Path, workflow_sha: str, *, check: bool = False) -> subprocess.CompletedProcess[str]:
     pins = json.loads((ROOT / "pins/stack-testing.json").read_text())
-    archive = ROOT / ".hiroba-cache" / f"helm-{pins['tools']['helm']['sha256']}.archive"
+    workspace = Path(os.environ.get("GITHUB_WORKSPACE", ROOT))
+    archive = workspace / ".hiroba-cache" / f"helm-{pins['tools']['helm']['sha256']}.archive"
     helm = Path(os.environ.get("HELM", shutil.which("helm") or "/opt/bin/helm"))
     if not archive.is_file():
         raise AssertionError("run install-ci-tools.sh helm before the hermetic release-please contract")

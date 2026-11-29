@@ -46,6 +46,7 @@ class ChartPackageTests(unittest.TestCase):
         mode_offset: int = 0,
         entries: dict[str, bytes] | None = None,
         member_type: str = "file",
+        duplicate_metadata: bool = False,
     ) -> None:
         selected = entries or ENTRIES
         with path.open("wb") as output:
@@ -68,6 +69,8 @@ class ChartPackageTests(unittest.TestCase):
                         data = selected[name]
                         member.size = len(data)
                         archive.addfile(member, io.BytesIO(data))
+                        if duplicate_metadata and name == "example/Chart.yaml":
+                            archive.addfile(member, io.BytesIO(data))
 
     def payload(self, package: Path) -> dict[str, str]:
         with tarfile.open(package, "r:gz") as archive:
@@ -121,6 +124,7 @@ class ChartPackageTests(unittest.TestCase):
             "parent traversal": {"example/Chart.yaml": CHART_YAML, "example/../escape": b"bad"},
             "ambiguous current directory": {"example/Chart.yaml": CHART_YAML, "./example/values.yaml": b"{}\n"},
             "backslash path": {"example/Chart.yaml": CHART_YAML, "example\\values.yaml": b"{}\n"},
+            "absolute path": {"example/Chart.yaml": CHART_YAML, "/example/values.yaml": b"{}\n"},
             "missing metadata": {"example/values.yaml": b"{}\n"},
             "wrong chart root": {"wrong/Chart.yaml": CHART_YAML},
         }
@@ -134,11 +138,27 @@ class ChartPackageTests(unittest.TestCase):
                     canonicalize_package(raw, output)
                 self.assertEqual(output.read_bytes(), b"known-good")
 
+    def test_duplicate_metadata_is_rejected(self) -> None:
+        raw = self.root / "duplicate.tgz"
+        self.raw_package(raw, duplicate_metadata=True)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            canonicalize_package(raw, self.root / "output.tgz")
+
     def test_non_regular_members_are_rejected(self) -> None:
         raw = self.root / "symlink.tgz"
         self.raw_package(raw, member_type="symlink")
         with self.assertRaisesRegex(ValueError, "non-regular"):
             canonicalize_package(raw, self.root / "output.tgz")
+
+    def test_malformed_archive_is_a_value_error_without_output_writes(self) -> None:
+        raw = self.root / "malformed.tgz"
+        raw.write_bytes(b"not a gzip archive")
+        output = self.root / "protected.tgz"
+        output.write_bytes(b"known-good")
+        with self.assertRaises(ValueError):
+            canonicalize_package(raw, output)
+        self.assertEqual(output.read_bytes(), b"known-good")
+
     def copy_chart(self, source: Path, destination: Path, *, reverse: bool, mode_offset: int = 0) -> None:
         destination.mkdir(parents=True)
         with os.scandir(source) as scanner:
@@ -260,6 +280,17 @@ class ChartPackageTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
         return chart
+
+    def test_cli_rejects_symlink_output_without_touching_target(self) -> None:
+        chart = self.root / "symlink-output/chart"
+        self.copy_chart(ROOT / "scaffold/charts/workflows-scaffold", chart, reverse=False)
+        target = self.root / "symlink-output/target.tgz"
+        target.write_bytes(b"known-good")
+        output = self.root / "symlink-output/canonical.tgz"
+        output.symlink_to(target)
+        result = self.run_cli(chart, output)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(target.read_bytes(), b"known-good")
 
     def test_cli_packages_monitoring_shape_with_identical_sha256(self) -> None:
         source = self.make_monitoring_shape(self.root / "monitoring-source")

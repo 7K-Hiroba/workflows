@@ -8,6 +8,8 @@ import os
 import subprocess
 import tarfile
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
@@ -26,12 +28,21 @@ def _member_name(member: tarfile.TarInfo) -> str:
     return name
 
 
+@contextmanager
+def _open_archive(source: Path) -> Iterator[tarfile.TarFile]:
+    try:
+        with tarfile.open(source, "r:gz") as archive:
+            yield archive
+    except (tarfile.TarError, EOFError) as error:
+        raise ValueError(f"chart package is not valid tar/gzip: {source}") from error
+
+
 def _canonical_bytes(source: Path) -> bytes:
     files: dict[str, bytes] = {}
     modes: dict[str, int] = {}
     names: set[str] = set()
     roots: set[str] = set()
-    with tarfile.open(source, "r:gz") as archive:
+    with _open_archive(source) as archive:
         members = archive.getmembers()
         if any(not (member.isfile() or member.isdir()) for member in members):
             raise ValueError("chart package contains an unsupported non-regular member")
@@ -152,8 +163,12 @@ def package_chart(
     check: bool = False,
 ) -> Path:
     """Package prepared chart source and atomically emit only canonical bytes."""
+    if chart.is_symlink():
+        raise ValueError(f"chart source must not be a symlink: {chart}")
     chart = chart.resolve()
-    output = output.resolve()
+    output = Path(os.path.abspath(output))
+    if output.is_symlink() or (output.exists() and not output.is_file()):
+        raise ValueError(f"canonical chart output must be a regular non-symlink file: {output}")
     if not chart.is_dir() or any(path.is_symlink() for path in chart.rglob("*")):
         raise ValueError(f"chart source must be a directory without symlinks: {chart}")
     if output.is_relative_to(chart):

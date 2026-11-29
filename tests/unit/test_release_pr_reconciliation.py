@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -161,6 +162,28 @@ class ReleasePRReconciliationTests(unittest.TestCase):
     def generate(self, module, binding=None):
         return module.generate_candidate(self.repo, binding or self.binding())
 
+    def commit_app_reconciliation(self, module, parent: str, paths: list[str]) -> str:
+        records = []
+        for path in sorted(paths):
+            content = (self.repo / path).read_bytes()
+            records.append({
+                "path": path, "mode": "100644", "action": "write",
+                "sha256": "sha256:" + hashlib.sha256(content).hexdigest(),
+            })
+        final_tree = git(self.repo, "write-tree")
+        message = "\n".join([
+            "chore: reconcile release-selected generated outputs", "",
+            "Hiroba-Reconciliation: v1",
+            f"Hiroba-Base-Sha: {self.B}",
+            f"Hiroba-Selected-Head-Sha: {parent}",
+            f"Hiroba-Final-Merge-Tree-Sha: {final_tree}",
+            f"Hiroba-Workflow-Sha: {NEW_R}",
+            "Hiroba-Run-Id: 999",
+            "Hiroba-Run-Attempt: 1",
+            f"Hiroba-Outputs: {module.output_records_payload(records)}", "",
+        ])
+        return commit(self.repo, message, app=True)
+
     def test_exact_head_generation_push_readback_and_noop_chain(self) -> None:
         module = load_module()
         binding = self.resolve(module)
@@ -226,6 +249,29 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "App|chain|selection"):
             self.generate(module, self.binding(headSha=human, selectionSha=""))
         self.assertEqual(self.transport.push_count, 1)
+
+    def test_forged_app_followup_with_self_consistent_receipt_fails_before_noop(self) -> None:
+        module = load_module()
+        first = self.generate(module)
+        git(self.repo, "checkout", "-q", "-B", "release-please--branches--main", first["headSha"])
+        (self.repo / "forged.txt").write_text("non-generated follow-up\n")
+        git(self.repo, "add", "forged.txt")
+        forged = self.commit_app_reconciliation(module, first["headSha"], ["forged.txt"])
+        with self.assertRaisesRegex(ValueError, "canonical|generated output|reconciliation"):
+            self.generate(module, self.binding(headSha=forged, selectionSha=""))
+        self.assertEqual(self.transport.push_count, 0)
+
+    def test_app_chain_cannot_mix_canonical_output_with_an_unexpected_file(self) -> None:
+        module = load_module()
+        canonical = self.generate(module)
+        git(self.repo, "checkout", "-q", "-B", "release-please--branches--main", self.S)
+        git(self.repo, "checkout", "-q", canonical["headSha"], "--", "catalog.yaml")
+        (self.repo / "forged.txt").write_text("unexpected file beside canonical output\n")
+        git(self.repo, "add", "catalog.yaml", "forged.txt")
+        mixed = self.commit_app_reconciliation(module, self.S, ["catalog.yaml", "forged.txt"])
+        with self.assertRaisesRegex(ValueError, "canonical|generated output|reconciliation"):
+            self.generate(module, self.binding(headSha=mixed, selectionSha=""))
+        self.assertEqual(self.transport.push_count, 0)
 
     def test_missing_action_proof_and_wrong_app_identity_fail_closed(self) -> None:
         module = load_module()

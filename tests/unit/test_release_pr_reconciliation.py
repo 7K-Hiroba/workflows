@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +13,7 @@ from pathlib import Path
 from tests.unit.test_validate_repository import make_valid_repo
 
 ROOT = Path(__file__).resolve().parents[2]
-PYTHON = ROOT / ".venv/bin/python"
+PYTHON = Path(sys.executable)
 SCRIPT = ROOT / "scripts/reconcile-release-pr.py"
 APP_NAME = "7k-hiroba-release-automation[bot]"
 APP_EMAIL = "5765894+7k-hiroba-release-automation[bot]@users.noreply.github.com"

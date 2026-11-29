@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ from tests.unit.test_release_metadata import write_marked_versions
 from tests.unit.test_validate_repository import make_valid_repo
 
 ROOT = Path(__file__).resolve().parents[2]
-PYTHON = ROOT / ".venv/bin/python"
+PYTHON = Path(sys.executable)
 SCRIPT = ROOT / "scripts/reconcile-release-outputs.py"
 NEW_R = "2" * 40
 OLD_R = "1" * 40

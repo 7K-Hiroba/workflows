@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-PYTHON = ROOT / ".venv/bin/python"
+PYTHON = Path(sys.executable)
 SCRIPT = ROOT / "scripts/generate-chart-lifecycle.py"
 REAL_HELM = shutil.which("helm") or "/opt/bin/helm"
 if str(ROOT / "scripts") not in sys.path:

@@ -18,7 +18,8 @@ from typing import Any
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.chart_lifecycle import canonicalize_package, is_producer_fixture_root  # noqa: E402
+from lib.chart_lifecycle import is_producer_fixture_root  # noqa: E402
+from lib.chart_package import CANONICALIZATION_ALGORITHM, chart_metadata, package_chart  # noqa: E402
 from lib.chart_testing import load as load_chart_test  # noqa: E402
 
 LIBRARY_ROOT = Path(__file__).resolve().parents[1]
@@ -30,23 +31,6 @@ PROVENANCE_SCHEMA = "inari.chart-lifecycle-fixture-provenance.v1"
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def chart_metadata(source: Path) -> dict[str, str]:
-    document = yaml.safe_load((source / "Chart.yaml").read_text(encoding="utf-8"))
-    if not isinstance(document, dict) or not document.get("name") or not document.get("version"):
-        raise ValueError(f"chart source has invalid name/version metadata: {source}")
-    return {"name": str(document["name"]), "version": str(document["version"])}
-
-
-def package_metadata(package: Path, helm: Path) -> dict[str, str]:
-    result = subprocess.run(
-        [str(helm), "show", "chart", str(package)], check=True, text=True, capture_output=True,
-    )
-    document = yaml.safe_load(result.stdout)
-    if not isinstance(document, dict) or not document.get("name") or not document.get("version"):
-        raise ValueError(f"chart package has invalid metadata: {package}")
-    return {"name": str(document["name"]), "version": str(document["version"])}
 
 
 def verify_no_symlinks(source: Path) -> None:
@@ -74,21 +58,9 @@ def package_source(source: Path, work: Path, helm: Path, label: str) -> tuple[by
         if path.is_file():
             os.utime(path, (0, 0))
     metadata = chart_metadata(copied)
-    destination = work / label / "package"
-    destination.mkdir(parents=True)
-    subprocess.run(
-        [str(helm), "package", str(copied), "--destination", str(destination)],
-        check=True, text=True, capture_output=True,
-    )
-    raw = destination / f"{metadata['name']}-{metadata['version']}.tgz"
-    if not raw.is_file():
-        raise ValueError(f"pinned Helm did not create expected {label} archive")
     canonical = work / label / "canonical.tgz"
-    canonicalize_package(raw, canonical)
-    packaged = package_metadata(canonical, helm)
-    if packaged != metadata:
-        raise ValueError(f"{label} archive metadata differs from its reviewed source")
-    return canonical.read_bytes(), packaged
+    package_chart(copied, canonical, helm)
+    return canonical.read_bytes(), metadata
 
 
 def validate_output_paths(root: Path, declaration: dict[str, Any]) -> None:
@@ -176,7 +148,7 @@ def generate_outputs(
         "helmVersion": expected_version,
         "helmArchiveSha256": expected_archive,
         "sourceFileMtimes": "unix-epoch",
-        "archiveCanonicalization": "sorted members, normalized tar metadata, zero gzip mtime",
+        "archiveCanonicalization": CANONICALIZATION_ALGORITHM,
         "command": "scripts/generate-chart-lifecycle.py --root <consumer> --chart <chart> --workflow-sha <immutable-R>",
     }
     if scope == "external-consumer":

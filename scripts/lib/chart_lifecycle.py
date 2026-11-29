@@ -16,7 +16,7 @@ from typing import Any
 
 import yaml
 
-from lib.chart_package import canonicalize_package
+from lib.chart_package import CANONICALIZATION_ALGORITHM, canonicalize_package, package_chart
 from lib.chart_testing import lifecycle_lane
 from lib.names import bounded_resource_name
 
@@ -99,7 +99,7 @@ def verify_generation_provenance(
     expected_generator = {
         "helmVersion": str(helm["version"]), "helmArchiveSha256": str(helm["sha256"]),
         "sourceFileMtimes": "unix-epoch",
-        "archiveCanonicalization": "sorted members, normalized tar metadata, zero gzip mtime",
+        "archiveCanonicalization": CANONICALIZATION_ALGORITHM,
     }
     for key, expected in expected_generator.items():
         if generator.get(key) != expected:
@@ -159,18 +159,12 @@ def preflight(
     )
 
     copied = work / "reproducible" / chart_dir.name
-    destination = work / "reproducible-package"
     shutil.copytree(chart_dir, copied)
-    destination.mkdir(parents=True)
     for path in copied.rglob("*"):
         if path.is_file():
             os.utime(path, (0, 0))
-    subprocess.run(["helm", "package", str(copied), "--destination", str(destination)], check=True, capture_output=True)
-    expected = destination / f"{chart_name}-{chart_version}.tgz"
-    if not expected.is_file():
-        raise ValueError("reproducible current chart package is missing")
     canonical = work / "canonical-current.tgz"
-    canonicalize_package(expected, canonical)
+    package_chart(copied, canonical, Path("helm"))
     if canonical.read_bytes() != (root / upgrade["currentPackage"]).read_bytes():
         raise ValueError("current package is not the reproducible package of reviewed chart source")
     return {"chartName": chart_name, "previous": previous, "current": current}

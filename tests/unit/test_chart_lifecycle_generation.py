@@ -119,6 +119,7 @@ exec "$REAL_HELM" "$@"
         provenance = json.loads((self.fixture / "provenance.json").read_text())
         self.assertEqual(provenance["generator"]["workflowSha"], NEW_R)
         self.assertEqual(provenance["generator"]["helmVersion"], "3.17.3")
+        self.assertEqual(provenance["generator"]["archiveCanonicalization"], "inari.chart-archive.v1")
         self.assertEqual([item["chartVersion"] for item in provenance["packages"]], ["0.0.9", "0.1.0"])
         self.assertEqual(self.chart_metadata("current.tgz")["version"], "0.1.0")
         self.assertEqual(self.chart_metadata("previous.tgz")["version"], "0.0.9")
@@ -127,9 +128,14 @@ exec "$REAL_HELM" "$@"
             self.assertEqual(package["sha256"], "sha256:" + digest)
 
         first = self.tree_bytes()
+        outputs = [self.fixture / name for name in ("previous.tgz", "current.tgz", "provenance.json")]
+        for output in outputs:
+            os.utime(output, (1_000_000, 1_000_000))
+        first_stats = [(output.stat().st_ino, output.stat().st_mtime_ns) for output in outputs]
         repeated = self.generate()
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.tree_bytes(), first)
+        self.assertEqual([(output.stat().st_ino, output.stat().st_mtime_ns) for output in outputs], first_stats)
         checked = self.run_generator("--workflow-sha", NEW_R, "--check")
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         self.assertEqual(self.tree_bytes(), first)
@@ -235,6 +241,15 @@ exec "$REAL_HELM" "$@"
                 os.environ.pop("GITHUB_REPOSITORY", None)
             else:
                 os.environ["GITHUB_REPOSITORY"] = previous
+
+    def test_generator_and_preflight_use_shared_package_adapter(self) -> None:
+        generator = SCRIPT.read_text()
+        self.assertIn("from lib.chart_package import", generator)
+        self.assertIn("package_chart(", generator)
+        self.assertNotIn('"package", str(copied)', generator)
+        lifecycle = (ROOT / "scripts/lib/chart_lifecycle.py").read_text()
+        self.assertIn("package_chart", lifecycle)
+        self.assertNotIn('subprocess.run(["helm", "package"', lifecycle)
 
     def test_wrong_helm_and_fixture_scope_are_rejected_without_writes(self) -> None:
         before = self.tree_bytes()

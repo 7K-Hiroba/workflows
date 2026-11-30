@@ -55,8 +55,10 @@ def write(root: Path, relative: str, content: str, executable: bool = False) -> 
         path.chmod(0o755)
 
 
-def add_caller(root: Path, template: str, *, output: str | None = None, job: str | None = None) -> Path:
-    text = (TEMPLATES / template).read_text(encoding="utf-8").replace("__WORKFLOWS_V1_SHA__", SHA)
+def add_caller(
+    root: Path, template: str, *, output: str | None = None, job: str | None = None, workflow_sha: str = SHA,
+) -> Path:
+    text = (TEMPLATES / template).read_text(encoding="utf-8").replace("__WORKFLOWS_V1_SHA__", workflow_sha)
     if job is not None:
         text = text.replace("  stack:\n", f"  {job}:\n")
     name = output or template.removesuffix(".template")
@@ -106,17 +108,7 @@ def make_full(root: Path, *, stack: bool = False) -> None:
         add_caller(root, "stack-test.yml.template")
 
 
-def make_monitoring(root: Path) -> None:
-    make_valid_repo(root)
-    config_path = root / ".hiroba.yaml"
-    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    config["components"].pop("extension")
-    config["components"].pop("ui")
-    config.pop("compatibility")
-    config["archetype"] = "stack"
-    config["stackTest"] = {"path": "tests/stack"}
-    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-    add_stack_suite(root)
+def add_monitoring_callers(root: Path, workflow_sha: str = SHA) -> None:
     for template in (
         "validate.yml.template",
         "test-packages.yml.template",
@@ -124,9 +116,9 @@ def make_monitoring(root: Path) -> None:
         "chart-ci.yml.template",
         "runtime-smoke.yml.template",
     ):
-        add_caller(root, template)
+        add_caller(root, template, workflow_sha=workflow_sha)
     stack = (TEMPLATES / "stack-test.yml.template").read_text(encoding="utf-8")
-    reusable = stack.split("  stack:\n", 1)[1].replace("__WORKFLOWS_V1_SHA__", SHA)
+    reusable = stack.split("  stack:\n", 1)[1].replace("__WORKFLOWS_V1_SHA__", workflow_sha)
     write(
         root,
         ".github/workflows/integration.yml",
@@ -144,6 +136,20 @@ jobs:
   integration:
 """ + reusable,
     )
+
+
+def make_monitoring(root: Path) -> None:
+    make_valid_repo(root)
+    config_path = root / ".hiroba.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config["components"].pop("extension")
+    config["components"].pop("ui")
+    config.pop("compatibility")
+    config["archetype"] = "stack"
+    config["stackTest"] = {"path": "tests/stack"}
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    add_stack_suite(root)
+    add_monitoring_callers(root)
 
 
 def make_package_only(root: Path) -> None:

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import yaml
 
+from tests.unit import test_derive_required_checks as required_checks
 from tests.unit import test_release_pr_reconciliation as release_pr
 from tests.unit.test_release_metadata import tree_bytes, write_marked_versions
 from tests.unit.test_validate_repository import make_valid_repo
@@ -25,6 +26,7 @@ NEWER = "1" * 40
 BOUNDARY = "2" * 40
 OLDER = "3" * 40
 CONTRACT_WORKFLOW_SHA = "98fa4598a4292e076c33a5d13996a3e99f7ffdb5"
+CURRENT_WORKFLOW_SHA = "5ec8420c81f9102b6e42e1d9d61aff5eee158c4f"
 ARGOCD_TAGS = {
     "chart-argocd-v0.1.0",
     "package-argocd-v1.3.0",
@@ -579,6 +581,176 @@ class ReleasePleaseContractTests(unittest.TestCase):
         self.assertEqual(
             release_pr.git(remote, "rev-parse", "refs/heads/" + release_pr.CANONICAL_BRANCH), selection,
         )
+
+    def test_monitoring_cli_generate_push_verify_and_historical_noop(self) -> None:
+        root = self.base / "monitoring-cli-flow"
+        make_monitoring(root)
+        enable_monitoring_stack(root)
+        for relative, current, selected in (
+            ("packages/monitoring-stack/package.yaml", "0.2.0", "1.3.0"),
+            ("packages/observability-pack/package.yaml", "0.3.0", "0.1.0"),
+        ):
+            path = root / relative
+            path.write_text(path.read_text().replace(f"version: {current}", f"version: {selected}"))
+        sync(root)
+        required_checks.add_monitoring_callers(root, CURRENT_WORKFLOW_SHA)
+        for script in ("build-indexes.py", "render-observability.py"):
+            generated = subprocess.run(
+                [str(PYTHON), str(ROOT / "scripts" / script), "--root", str(root)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
+
+        result, payload = self.run_contract(root, commits=[
+            {"sha": NEWER, "message": "fix: selected monitoring chart", "files": ["charts/monitoring/CHANGELOG.md"]},
+            {
+                "sha": BOUNDARY, "message": "feat: selected monitoring stack",
+                "files": ["packages/monitoring-stack/CHANGELOG.md"],
+            },
+            {
+                "sha": OLDER, "message": "fix: selected observability pack",
+                "files": ["packages/observability-pack/CHANGELOG.md"],
+            },
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(payload["version"], "17.6.0")
+        self.assertEqual(len(payload["pullRequests"]), 1)
+
+        release_pr.git(root, "init", "-q", "-b", "main")
+        release_pr.git(root, "config", "user.name", "Reviewer")
+        release_pr.git(root, "config", "user.email", "reviewer@example.com")
+        base = commit_all(root, "chore: reviewed monitoring base")
+        remote = self.base / "monitoring-cli-remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True, capture_output=True)
+        release_pr.git(root, "remote", "add", "origin", str(remote))
+        release_pr.git(root, "push", "origin", "main")
+        release_pr.git(root, "checkout", "-q", "-b", release_pr.CANONICAL_BRANCH)
+        materialize_selected_changes(root, payload["changes"])
+        selection = release_pr.commit(root, "chore: release main", api_selection=True)
+        release_pr.git(root, "push", "origin", release_pr.CANONICAL_BRANCH)
+        selected = json.loads((root / ".release-please-manifest.json").read_text())
+        self.assertEqual(selected, {
+            "charts/monitoring": "0.1.1",
+            "packages/monitoring-stack": "1.4.0",
+            "packages/observability-pack": "0.1.1",
+        })
+
+        repository = "7K-Hiroba/monitoring"
+        pr = {
+            "number": 17, "state": "open", "draft": False, "baseRef": "main", "baseSha": base,
+            "headRef": release_pr.CANONICAL_BRANCH, "headSha": selection,
+            "headRepository": repository, "author": release_pr.APP_NAME, "repository": repository,
+        }
+        transport = release_pr.FakeTransport(remote, pr, repository=repository)
+        transport.contexts = set(required_checks.MONITORING)
+        module = release_pr.load_module()
+        binding = module.resolve_release_pr(
+            transport, root, repository=repository, expected_base=base, action_pr_number=17,
+            selection_sha=selection, app=release_pr.APP, workflow_sha=CURRENT_WORKFLOW_SHA,
+            run_id="46488215517", run_attempt="3",
+        )
+        self.assertEqual(binding["selectionProof"], release_pr.selection_proof(selection))
+        self.assertEqual(binding["requiredContexts"], sorted(required_checks.MONITORING))
+        self.assertEqual(binding["tokenScope"], {
+            "repository": repository, "permissions": {"contents": "write", "pull-requests": "write"},
+        })
+        derivation = binding["requiredCheckDerivation"]
+        self.assertEqual(derivation["schema"], "inari.required-checks.v1")
+        self.assertEqual(derivation["producerWorkflowSha"], CURRENT_WORKFLOW_SHA)
+        self.assertEqual(derivation["requiredContexts"], sorted(required_checks.MONITORING))
+        self.assertEqual(derivation["matchedRuleset"], {
+            "id": 28104680, "name": "main-protected", "enforcement": "active", "strict": True,
+        })
+        self.assertEqual([item["context"] for item in derivation["directJobs"]], ["components"])
+        self.assertEqual(
+            {(item["reusableWorkflow"], item["callerJob"]) for item in derivation["callers"]},
+            {
+                ("validate-packages.yml", "validate"), ("test-packages.yml", "test"),
+                ("test-observability.yml", "test"), ("ci-chart.yml", "chart"),
+                ("test-runtime-smoke.yml", "smoke"), ("test-stack.yml", "integration"),
+            },
+        )
+
+        source = self.base / "monitoring-binding.json"
+        candidate_output = self.base / "monitoring-candidate.json"
+        release_pr.write_json(source, binding)
+        env = os.environ.copy()
+        for name in module.TOKEN_VARIABLES:
+            env[name] = "forbidden-monitoring-generation-token"
+        generated = release_pr.run_cli("generate", root, source, candidate_output, env=env)
+        self.assertTrue(candidate_output.is_file(), generated.stdout + generated.stderr)
+        candidate = json.loads(candidate_output.read_text(encoding="utf-8"))
+        self.assertEqual(candidate["status"], "commit-created")
+        self.assertFalse(candidate["current"])
+        self.assertEqual(candidate["changedPaths"], ["catalog.yaml"])
+        self.assertEqual(candidate["selectedVersions"], selected)
+        self.assertEqual(candidate["selectionProof"], binding["selectionProof"])
+        self.assertEqual(candidate["runId"], "46488215517")
+        self.assertEqual(candidate["runAttempt"], "3")
+        self.assertEqual(
+            release_pr.git(root, "show", "-s", "--format=%P", candidate["headSha"]).split(), [selection],
+        )
+        self.assertEqual(transport.push_count, 0)
+        self.assertEqual(
+            release_pr.git(remote, "rev-parse", "refs/heads/" + release_pr.CANONICAL_BRANCH), selection,
+        )
+        # The workflow uses set -e: this CLI status is the gate that must reach the real push.
+        self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
+
+        pushed_output = self.base / "monitoring-pushed.json"
+        verified_output = self.base / "monitoring-verified.json"
+        historical_source = self.base / "monitoring-historical-binding.json"
+        historical_output = self.base / "monitoring-historical-noop.json"
+        previous = {name: os.environ.get(name) for name in module.TOKEN_VARIABLES}
+        os.environ["GH_TOKEN"] = "local-monitoring-app-token"
+        os.environ["HIROBA_APP_TOKEN"] = "local-monitoring-app-token"
+        try:
+            push_status, push_stdout, push_stderr = release_pr.invoke_main(
+                module,
+                "push", "--repo", str(root), "--input", str(candidate_output), "--output", str(pushed_output),
+                transport=transport,
+            )
+            self.assertEqual(push_status, 0, push_stdout + push_stderr)
+            pushed = json.loads(pushed_output.read_text(encoding="utf-8"))
+            self.assertEqual(pushed["status"], "reconciled")
+            self.assertTrue(pushed["current"])
+            self.assertEqual(transport.push_count, 1)
+            self.assertEqual(
+                release_pr.git(remote, "rev-parse", "refs/heads/" + release_pr.CANONICAL_BRANCH),
+                candidate["headSha"],
+            )
+
+            verify_status, verify_stdout, verify_stderr = release_pr.invoke_main(
+                module,
+                "verify", "--repo", str(root), "--input", str(pushed_output), "--output", str(verified_output),
+            )
+            self.assertEqual(verify_status, 0, verify_stdout + verify_stderr)
+            verified = json.loads(verified_output.read_text(encoding="utf-8"))
+            self.assertEqual(verified["check"], "passed")
+            self.assertEqual(verified["readback"], "passed")
+            self.assertTrue(verified["current"])
+            self.assertEqual(verified["finalMergeTreeSha"], candidate["finalMergeTreeSha"])
+
+            release_pr.write_json(historical_source, {
+                **binding, "headSha": candidate["headSha"], "selectionSha": "", "actionPrNumber": None,
+            })
+            historical_result = release_pr.run_cli(
+                "generate", root, historical_source, historical_output, env=env,
+            )
+            self.assertEqual(historical_result.returncode, 0, historical_result.stdout + historical_result.stderr)
+            historical = json.loads(historical_output.read_text(encoding="utf-8"))
+            self.assertEqual(historical["status"], "no-op")
+            self.assertTrue(historical["current"])
+            self.assertEqual(historical["headSha"], candidate["headSha"])
+            self.assertEqual(historical["changedPaths"], [])
+            self.assertEqual(transport.push_count, 1)
+            self.assertEqual(transport.commit_proof_calls, [selection])
+        finally:
+            for name, value in previous.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
     def test_real_selection_reconciles_all_outputs_after_unchanged_version_migration(self) -> None:
         root = self.base / "selected-outputs"

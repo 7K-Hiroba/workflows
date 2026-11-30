@@ -24,6 +24,7 @@ import yaml
 SCRIPT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_ROOT))
 from lib.paths import confined_path  # noqa: E402
+from lib.required_checks import require_exact_strict_rulesets  # noqa: E402
 
 
 def load_script(filename: str) -> Any:
@@ -149,26 +150,7 @@ def api_selection_proof(repo: Path, selection: str, raw: Any) -> dict[str, Any]:
 
 
 def require_strict_rulesets(rulesets: list[dict[str, Any]], required_contexts: set[str]) -> dict[str, Any]:
-    if not required_contexts:
-        raise ValueError("relevant required checks must be declared and verified")
-    for ruleset in rulesets:
-        if ruleset.get("enforcement") != "active":
-            continue
-        conditions = ruleset.get("conditions", {}).get("ref_name", {}).get("include", [])
-        if not any(item in {"refs/heads/main", "~DEFAULT_BRANCH"} for item in conditions):
-            continue
-        for rule in ruleset.get("rules", []):
-            if rule.get("type") != "required_status_checks":
-                continue
-            parameters = rule.get("parameters", {})
-            contexts = {item.get("context") for item in parameters.get("required_status_checks", [])}
-            if parameters.get("strict_required_status_checks_policy") is not True:
-                raise ValueError("main required checks do not enforce strict up-to-date freshness")
-            missing = sorted(required_contexts - contexts)
-            if missing:
-                raise ValueError("main protection is missing relevant required checks: " + ", ".join(missing))
-            return ruleset
-    raise ValueError("no active strict main ruleset with the relevant required checks was verified")
+    return require_exact_strict_rulesets(rulesets, required_contexts)
 
 
 def resolve_release_pr(

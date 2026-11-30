@@ -937,6 +937,8 @@ def main() -> int:
             result = verify_candidate(args.repo.resolve(), candidate) if candidate.get("current") else candidate
         write_json(args.output, result)
         print(json.dumps(result, separators=(",", ":"), sort_keys=True))
+        if args.command == "generate":
+            return 0
         return 0 if result.get("current", True) else 2
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:
         print(f"::error::{exc}", file=sys.stderr)

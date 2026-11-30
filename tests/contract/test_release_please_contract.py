@@ -24,6 +24,7 @@ SCRIPT = ROOT / "tests/release-please-contract/contract.js"
 NEWER = "1" * 40
 BOUNDARY = "2" * 40
 OLDER = "3" * 40
+CONTRACT_WORKFLOW_SHA = "98fa4598a4292e076c33a5d13996a3e99f7ffdb5"
 ARGOCD_TAGS = {
     "chart-argocd-v0.1.0",
     "package-argocd-v1.3.0",
@@ -469,6 +470,7 @@ class ReleasePleaseContractTests(unittest.TestCase):
     def test_real_api_selection_shape_resolve_and_tokenless_generate(self) -> None:
         root = self.base / "api-selection-resolve-generate"
         make_valid_repo(root)
+        release_pr.add_full_callers(root, CONTRACT_WORKFLOW_SHA)
         for script in ("sync-release-please-config.py", "build-indexes.py", "render-observability.py"):
             result = subprocess.run(
                 [str(PYTHON), str(ROOT / "scripts" / script), "--root", str(root)],
@@ -503,11 +505,32 @@ class ReleasePleaseContractTests(unittest.TestCase):
         module = release_pr.load_module()
         binding = module.resolve_release_pr(
             transport, root, repository=repository, expected_base=base, action_pr_number=61,
-            selection_sha=selection, app=release_pr.APP, required_contexts=release_pr.REQUIRED,
-            workflow_sha="98fa4598a4292e076c33a5d13996a3e99f7ffdb5",
+            selection_sha=selection, app=release_pr.APP,
+            workflow_sha=CONTRACT_WORKFLOW_SHA,
             run_id="46309723467", run_attempt="1",
         )
         self.assertEqual(binding["schema"], release_pr.BINDING_SCHEMA)
+        self.assertEqual(binding["requiredContexts"], sorted(release_pr.REQUIRED))
+        derivation = binding["requiredCheckDerivation"]
+        self.assertEqual(derivation["schema"], "inari.required-checks.v1")
+        self.assertEqual(derivation["producerWorkflowSha"], CONTRACT_WORKFLOW_SHA)
+        self.assertEqual(derivation["requiredContexts"], sorted(release_pr.REQUIRED))
+        self.assertEqual(derivation["matchedRuleset"], {
+            "id": 28104680, "name": "main-protected", "enforcement": "active", "strict": True,
+        })
+        self.assertEqual(derivation["capabilities"], [
+            "chart", "compat", "extension", "observability", "packages", "smoke", "ui", "validate",
+        ])
+        self.assertEqual(
+            {(item["reusableWorkflow"], item["callerJob"]) for item in derivation["callers"]},
+            {
+                ("validate-packages.yml", "validate"), ("test-packages.yml", "test"),
+                ("test-observability.yml", "test"), ("ci-go-extension.yml", "go"),
+                ("ci-ui-extension.yml", "ui"), ("ci-chart.yml", "chart"),
+                ("compat-check.yml", "compat"), ("test-runtime-smoke.yml", "smoke"),
+            },
+        )
+        self.assertEqual(derivation["directJobs"], [])
         self.assertEqual(binding["selectionProof"], release_pr.selection_proof(selection))
         self.assertEqual(binding["baseSha"], base)
         self.assertEqual(binding["headSha"], selection)

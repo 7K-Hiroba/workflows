@@ -35,14 +35,14 @@ REQUIRED = {
 NEW_R = "2" * 40
 
 
-def add_full_callers(root: Path) -> None:
+def add_full_callers(root: Path, workflow_sha: str = NEW_R) -> None:
     source = ROOT / "scaffold" / ".github" / "workflows"
     for template in (
         "validate.yml.template", "test-packages.yml.template", "observability.yml.template",
         "extension-ci.yml.template", "chart-ci.yml.template", "compat-pr.yml.template",
         "runtime-smoke.yml.template",
     ):
-        text = (source / template).read_text(encoding="utf-8").replace("__WORKFLOWS_V1_SHA__", NEW_R)
+        text = (source / template).read_text(encoding="utf-8").replace("__WORKFLOWS_V1_SHA__", workflow_sha)
         path = root / ".github" / "workflows" / template.removesuffix(".template")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")

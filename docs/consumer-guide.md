@@ -33,4 +33,20 @@ Adoption of the reconciling producer is a reviewed, unchanged-version migration.
 
 The existing App is fixed to app ID `5765894`, slug `7k-hiroba-release-automation`, and installation ID `182107532`. Its token must name only the adopting repository and only `contents:write` plus `pull-requests:write`. Before enablement, re-read the consumer's active main ruleset and prove strict up-to-date checks with every relevant result context. ArgoCD ruleset `28104680` is the reviewed precondition evidence for ArgoCD only; no other consumer inherits it. No settings change, new App, secret inheritance, or test-lane publish permission is part of adoption.
 
+### Exact relevant required checks
+
+Release reconciliation derives required contexts internally from canonical app-config-v2 discovery, recognized consumer callers pinned to the exact producer SHA, and the actual jobs in that resolved producer. Callers cannot supply a required-check list. Every declared capability must have its real caller; undeclared or no-op callers, mutable/mixed pins, unknown workflows, removed work/result jobs, and ambiguous contexts fail closed. Package tests require their real `plan` and `result` contexts. Observability requires its real work and result contexts; its existing `test / result` name is deduplicated with package tests without dropping either evidence source. Substantive consumer-owned terminal PR jobs, such as monitoring's `components`, remain required when no aggregate covers them.
+
+The standalone preflight uses the same policy and emits an `inari.required-checks.v1` receipt:
+
+```sh
+python3 scripts/derive-required-checks.py \
+  --root CONSUMER_CHECKOUT \
+  --producer-root PRODUCER_CHECKOUT \
+  --expected-workflow-sha PRODUCER_FULL_SHA \
+  --output required-checks.json
+```
+
+An applicable active main ruleset must enforce strict up-to-date freshness and its required contexts must equal the receipt exactly, not merely contain a subset. Missing, extra, duplicate, disabled/evaluate, non-strict, wrong-ref, and ambiguous multiple policies fail. The producer records the matched ruleset identity but never changes settings. In particular, current ArgoCD retains its real nine contexts (`validate / result`, `go / result`, `ui / result`, `chart / result`, `compat / result`, `smoke / result`, `test / plan`, `test / result`, `test / test`). The reviewed monitoring caller shape derives exactly eight: `validate / result`, `chart / result`, `smoke / result`, `test / plan`, `test / result`, `test / test`, `integration / result`, and `components`; it must not invent go/UI/compat lanes or omit package/observability work.
+
 The scaffold is a contract fixture, not a trusted app. Do not register its CI artifacts as a source. Real deployment and environment verification are separate tasks.

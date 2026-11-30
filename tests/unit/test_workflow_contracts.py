@@ -997,6 +997,33 @@ exit 2
         for earlier, later in (("sync", "preflight"), ("preflight", "select"), ("select", "resolve"), ("resolve", "generate"), ("generate", "push"), ("push", "verify")):
             self.assertLess(order.index(earlier), order.index(later))
 
+    def test_release_please_derives_exact_checks_without_caller_overrides(self) -> None:
+        path = WORKFLOWS / "release-please.yml"
+        text = path.read_text()
+        self.assertNotIn("--required-check", text)
+        workflow = yaml.safe_load(text)
+        steps = workflow["jobs"]["propose"]["steps"]
+        by_id = {step.get("id"): step for step in steps if step.get("id")}
+        derive = by_id["derive-checks"]
+        self.assertIn("inputs.library-mode == false", derive["if"])
+        for fragment in (
+            "scripts/derive-required-checks.py", "--root consumer",
+            "--producer-root .hiroba/workflows", "--expected-workflow-sha",
+            "${{ job.workflow_sha }}", "required-checks.json",
+        ):
+            self.assertIn(fragment, derive["run"])
+        environment = yaml.safe_dump(derive.get("env", {}))
+        self.assertNotIn("TOKEN", environment)
+        self.assertNotIn("private-key", environment)
+        order = [step.get("id") for step in steps]
+        self.assertLess(order.index("preflight"), order.index("derive-checks"))
+        self.assertLess(order.index("derive-checks"), order.index("select"))
+        evidence = by_id["derive-evidence"]
+        self.assertTrue(str(evidence["uses"]).startswith("actions/upload-artifact@"))
+        self.assertEqual(evidence["with"]["path"], "${{ runner.temp }}/required-checks.json")
+        self.assertEqual(evidence["with"]["if-no-files-found"], "warn")
+        self.assertIn("required-checks-", evidence["with"]["name"])
+
     def test_required_validate_lane_uses_the_complete_inventory_with_pinned_helm(self) -> None:
         path = WORKFLOWS / "validate-packages.yml"
         text = path.read_text()

@@ -287,6 +287,28 @@ class DeriveRequiredChecksTests(unittest.TestCase):
         self.assertIn(("test-observability.yml", "test"), sources)
         self.assertIn(("test-stack.yml", "integration"), sources)
 
+    def test_monitoring_missing_ruleset_and_provisional_lane_mismatches_fail(self) -> None:
+        make_monitoring(self.root)
+        receipt = self.assert_derived(MONITORING)
+        required = set(receipt["requiredContexts"])
+        module = load_reconcile()
+        with self.assertRaisesRegex(ValueError, "no active strict main ruleset"):
+            module.require_strict_rulesets([], required)
+        legacy_nine = {
+            "validate / result", "go / result", "ui / result", "chart / result",
+            "compat / result", "smoke / result", "test / result", "test / plan", "test / test",
+        }
+        with self.assertRaisesRegex(ValueError, "extra=.*compat / result.*go / result.*ui / result"):
+            module.require_strict_rulesets([ruleset(sorted(legacy_nine))], required)
+        with self.assertRaisesRegex(ValueError, "missing=.*components.*integration / result"):
+            module.require_strict_rulesets([ruleset(sorted(legacy_nine))], required)
+        classic_g1 = {
+            "chart / result", "components", "integration / result", "smoke / result",
+            "test / result", "validate / result",
+        }
+        with self.assertRaisesRegex(ValueError, "missing=.*test / plan.*test / test"):
+            module.require_strict_rulesets([ruleset(sorted(classic_g1))], required)
+
     def test_missing_capability_callers_fail_instead_of_reducing_protection(self) -> None:
         cases = (
             (make_full, ".github/workflows/validate.yml", "validate"),

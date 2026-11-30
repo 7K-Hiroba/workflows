@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.1](https://github.com/7K-Hiroba/workflows/compare/v2.3.0...v2.3.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* allow generated candidates to reach push ([#66](https://github.com/7K-Hiroba/workflows/issues/66)) ([de79da5](https://github.com/7K-Hiroba/workflows/commit/de79da557f8e28c67b7bf17e0b6aec003661af84))
+
 ## [2.3.0](https://github.com/7K-Hiroba/workflows/compare/v2.2.0...v2.3.0) (2026-11-30)
 
 

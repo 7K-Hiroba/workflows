@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -9,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.unit.test_validate_repository import make_valid_repo
 
@@ -97,6 +100,30 @@ def load_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def write_json(path: Path, value: dict) -> None:
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def run_cli(command: str, repo: Path, source: Path, output: Path, *, env=None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(PYTHON), str(SCRIPT), command, "--repo", str(repo), "--input", str(source), "--output", str(output)],
+        text=True, capture_output=True, check=False, env=env,
+    )
+
+
+def invoke_main(module, *args: str, transport=None) -> tuple[int, str, str]:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with (
+        mock.patch.object(sys, "argv", [str(SCRIPT), *args]),
+        mock.patch.object(module, "GitHubTransport", return_value=transport),
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+        status = module.main()
+    return status, stdout.getvalue(), stderr.getvalue()
 
 
 class FakeTransport:
@@ -278,6 +305,110 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         self.assertEqual(noop["status"], "no-op")
         self.assertEqual(noop["headSha"], candidate["headSha"])
         self.assertEqual(noop["changedPaths"], [])
+
+    def test_generate_cli_returns_zero_after_creating_valid_commit(self) -> None:
+        module = load_module()
+        binding = self.resolve(module)
+        source = self.base / "generate-binding.json"
+        output = self.base / "generate-candidate.json"
+        write_json(source, binding)
+        env = os.environ.copy()
+        for name in module.TOKEN_VARIABLES:
+            env[name] = "forbidden-cli-generation-token"
+
+        result = run_cli("generate", self.repo, source, output, env=env)
+
+        self.assertTrue(output.is_file(), result.stdout + result.stderr)
+        candidate = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(result.stdout), candidate)
+        self.assertEqual(candidate["status"], "commit-created")
+        self.assertFalse(candidate["current"])
+        self.assertEqual(candidate["changedPaths"], ["catalog.yaml"])
+        self.assertEqual(candidate["selectedHeadSha"], self.S)
+        self.assertEqual(git(self.repo, "show", "-s", "--format=%P", candidate["headSha"]).split(), [self.S])
+        self.assertEqual(candidate["runId"], "123")
+        self.assertEqual(candidate["runAttempt"], "1")
+        self.assertEqual(candidate["selectionProof"], binding["selectionProof"])
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"), self.S)
+        self.assertEqual(self.transport.push_count, 0)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_generate_cli_returns_zero_for_historical_noop(self) -> None:
+        module = load_module()
+        candidate = self.generate(module)
+        module.push_candidate(self.transport, self.repo, candidate)
+        source = self.base / "noop-binding.json"
+        output = self.base / "noop-candidate.json"
+        write_json(source, self.binding(
+            headSha=candidate["headSha"], selectionSha="", actionPrNumber=None,
+        ))
+
+        result = run_cli("generate", self.repo, source, output)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        noop = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(result.stdout), noop)
+        self.assertEqual(noop["status"], "no-op")
+        self.assertTrue(noop["current"])
+        self.assertEqual(noop["headSha"], candidate["headSha"])
+        self.assertEqual(noop["changedPaths"], [])
+        self.assertEqual(self.transport.push_count, 1)
+
+    def test_push_and_verify_cli_return_two_for_noncurrent_base_move(self) -> None:
+        module = load_module()
+        candidate = self.generate(module)
+
+        def move_base():
+            git(self.repo, "checkout", "-q", "main")
+            (self.repo / "README.md").write_text("new main\n")
+            new_base = commit(self.repo, "fix: newer main")
+            git(self.repo, "push", "origin", new_base + ":refs/heads/main")
+            self.pr["baseSha"] = new_base
+
+        self.transport.after_push = move_base
+        source = self.base / "push-candidate.json"
+        pushed_output = self.base / "push-noncurrent.json"
+        write_json(source, candidate)
+        push_status, push_stdout, push_stderr = invoke_main(
+            module,
+            "push", "--repo", str(self.repo), "--input", str(source), "--output", str(pushed_output),
+            transport=self.transport,
+        )
+
+        self.assertEqual(push_status, 2, push_stdout + push_stderr)
+        pushed = json.loads(pushed_output.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(push_stdout), pushed)
+        self.assertEqual(pushed["status"], "base-moved-after-push")
+        self.assertFalse(pushed["current"])
+        self.assertEqual(self.transport.push_count, 1)
+        self.assertEqual(
+            git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"), candidate["headSha"],
+        )
+
+        verified_output = self.base / "verify-noncurrent.json"
+        verify_status, verify_stdout, verify_stderr = invoke_main(
+            module,
+            "verify", "--repo", str(self.repo), "--input", str(pushed_output), "--output", str(verified_output),
+        )
+        self.assertEqual(verify_status, 2, verify_stdout + verify_stderr)
+        self.assertEqual(json.loads(verified_output.read_text(encoding="utf-8")), pushed)
+        self.assertEqual(json.loads(verify_stdout), pushed)
+
+    def test_cli_exceptions_return_one_without_writing_output(self) -> None:
+        source = self.base / "malformed.json"
+        source.write_text("{", encoding="utf-8")
+        env = os.environ.copy()
+        env["GH_TOKEN"] = "local-test-token"
+        env["HIROBA_APP_TOKEN"] = "local-test-token"
+        for command in ("generate", "push", "verify"):
+            with self.subTest(command=command):
+                output = self.base / f"{command}-exception.json"
+                result = run_cli(command, self.repo, source, output, env=env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("::error::", result.stderr)
+                self.assertFalse(output.exists())
+        self.assertEqual(self.transport.push_count, 0)
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"), self.S)
 
     def test_final_readback_revalidates_required_check_derivation(self) -> None:
         module = load_module()

@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.0](https://github.com/7K-Hiroba/workflows/compare/v2.2.0...v2.3.0) (2026-11-30)
+
+
+### Features
+
+* derive consumer-relevant required checks from recognized callers and real workflow jobs ([#64](https://github.com/7K-Hiroba/workflows/issues/64)) ([bf18c92](https://github.com/7K-Hiroba/workflows/commit/bf18c92a5190591ce15d9ae8ade2fd999a84cc5c))
+
 ## [2.2.0](https://github.com/7K-Hiroba/workflows/compare/v2.1.2...v2.2.0) (2026-11-29)
 
 

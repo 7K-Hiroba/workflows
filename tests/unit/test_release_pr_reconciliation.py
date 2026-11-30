@@ -13,6 +13,8 @@ from pathlib import Path
 from tests.unit.test_validate_repository import make_valid_repo
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from lib.required_checks import derive_required_checks  # noqa: E402
 PYTHON = Path(sys.executable)
 SCRIPT = ROOT / "scripts/reconcile-release-pr.py"
 APP_NAME = "7k-hiroba-release-automation[bot]"
@@ -26,8 +28,24 @@ SELECTION_PROOF_SCHEMA = "inari.release-pr-selection-proof.v1"
 CANONICAL_BRANCH = "release-please--branches--main"
 APP = {"appId": "5765894", "appSlug": "7k-hiroba-release-automation", "installationId": "182107532"}
 REPOSITORY = "7K-Hiroba/argocd"
-REQUIRED = {"validate / result", "chart / result"}
+REQUIRED = {
+    "validate / result", "go / result", "ui / result", "chart / result",
+    "compat / result", "smoke / result", "test / plan", "test / result", "test / test",
+}
 NEW_R = "2" * 40
+
+
+def add_full_callers(root: Path, workflow_sha: str = NEW_R) -> None:
+    source = ROOT / "scaffold" / ".github" / "workflows"
+    for template in (
+        "validate.yml.template", "test-packages.yml.template", "observability.yml.template",
+        "extension-ci.yml.template", "chart-ci.yml.template", "compat-pr.yml.template",
+        "runtime-smoke.yml.template",
+    ):
+        text = (source / template).read_text(encoding="utf-8").replace("__WORKFLOWS_V1_SHA__", workflow_sha)
+        path = root / ".github" / "workflows" / template.removesuffix(".template")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
 
 
 def git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
@@ -87,6 +105,7 @@ class FakeTransport:
         self.pr = pr
         self.strict = strict
         self.repository = repository
+        self.contexts = set(REQUIRED)
         self.before_push = None
         self.after_push = None
         self.push_count = 0
@@ -105,7 +124,7 @@ class FakeTransport:
                 "type": "required_status_checks",
                 "parameters": {
                     "strict_required_status_checks_policy": self.strict,
-                    "required_status_checks": [{"context": context} for context in sorted(REQUIRED)],
+                    "required_status_checks": [{"context": context} for context in sorted(self.contexts)],
                 },
             }],
         }]
@@ -148,6 +167,11 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         self.repo = self.base / "repo"
         self.remote = self.base / "remote.git"
         make_valid_repo(self.repo)
+        add_full_callers(self.repo)
+        self.valid_derivation = derive_required_checks(self.repo, ROOT, NEW_R)
+        self.valid_derivation["matchedRuleset"] = {
+            "id": 28104680, "name": "main-protected", "enforcement": "active", "strict": True,
+        }
         for script in ("sync-release-please-config.py", "build-indexes.py", "render-observability.py"):
             result = subprocess.run([str(PYTHON), str(ROOT / "scripts" / script), "--root", str(self.repo)], capture_output=True)
             self.assertEqual(result.returncode, 0)
@@ -190,12 +214,14 @@ class ReleasePRReconciliationTests(unittest.TestCase):
             "workflowSha": NEW_R, "runId": "123", "runAttempt": "1",
             "app": APP, "selectionSha": self.S, "selectionProof": selection_proof(self.S),
             "tokenScope": {"repository": REPOSITORY, "permissions": {"contents": "write", "pull-requests": "write"}},
+            "requiredContexts": sorted(REQUIRED),
+            "requiredCheckDerivation": json.loads(json.dumps(self.valid_derivation)),
         }
         value.update(overrides)
         return value
 
     def resolve(self, module, **kwargs):
-        options = {"selection_sha": self.S, "app": APP, "required_contexts": REQUIRED}
+        options = {"selection_sha": self.S, "app": APP}
         options.update(kwargs)
         return module.resolve_release_pr(
             self.transport, self.repo, repository=REPOSITORY, expected_base=self.B,
@@ -252,6 +278,14 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         self.assertEqual(noop["status"], "no-op")
         self.assertEqual(noop["headSha"], candidate["headSha"])
         self.assertEqual(noop["changedPaths"], [])
+
+    def test_final_readback_revalidates_required_check_derivation(self) -> None:
+        module = load_module()
+        candidate = self.generate(module, self.resolve(module))
+        pushed = module.push_candidate(self.transport, self.repo, candidate)
+        pushed["requiredCheckDerivation"]["requiredContexts"].remove("chart / result")
+        with self.assertRaisesRegex(ValueError, "derivation receipt|required contexts"):
+            module.verify_candidate(self.repo, pushed)
 
     def assert_generation_rejected_without_candidate(self, module, binding, pattern: str) -> None:
         before_commits = git(self.repo, "rev-list", "--all", "--count")
@@ -493,7 +527,7 @@ class ReleasePRReconciliationTests(unittest.TestCase):
                     module.resolve_release_pr(
                         transport, self.repo, repository=REPOSITORY, expected_base=self.B,
                         action_pr_number=7, selection_sha=self.S, app=APP,
-                        required_contexts=REQUIRED, workflow_sha=NEW_R, **identity,
+                        workflow_sha=NEW_R, **identity,
                     )
                 self.assertEqual(transport.push_count, 0)
 
@@ -552,14 +586,56 @@ class ReleasePRReconciliationTests(unittest.TestCase):
             transport.commit_proof(REPOSITORY, self.S[:7])
         self.assertEqual(len(calls), 1)
 
-    def test_strict_freshness_and_relevant_checks_are_required(self) -> None:
+    def test_strict_freshness_and_derived_checks_are_required(self) -> None:
         module = load_module()
         self.transport.strict = False
         with self.assertRaisesRegex(ValueError, "strict|active"):
             self.resolve(module)
         self.transport.strict = True
-        with self.assertRaisesRegex(ValueError, "required"):
-            self.resolve(module, required_contexts=REQUIRED | {"smoke / result"})
+        self.transport.contexts = REQUIRED - {"smoke / result"}
+        with self.assertRaisesRegex(ValueError, "missing|exact|required"):
+            self.resolve(module)
+        self.transport.contexts = REQUIRED | {"stale / result"}
+        with self.assertRaisesRegex(ValueError, "extra|exact|required"):
+            self.resolve(module)
+
+    def test_resolve_embeds_real_derivation_receipt_and_matched_ruleset(self) -> None:
+        module = load_module()
+        binding = self.resolve(module)
+        self.assertEqual(binding["requiredContexts"], sorted(REQUIRED))
+        receipt = binding["requiredCheckDerivation"]
+        self.assertEqual(receipt["schema"], "inari.required-checks.v1")
+        self.assertEqual(receipt["producerWorkflowSha"], NEW_R)
+        self.assertEqual(receipt["requiredContexts"], sorted(REQUIRED))
+        self.assertEqual(receipt["matchedRuleset"]["id"], 28104680)
+        self.assertEqual(
+            {(item["reusableWorkflow"], item["callerJob"]) for item in receipt["callers"]},
+            {
+                ("validate-packages.yml", "validate"), ("test-packages.yml", "test"),
+                ("test-observability.yml", "test"), ("ci-go-extension.yml", "go"),
+                ("ci-ui-extension.yml", "ui"), ("ci-chart.yml", "chart"),
+                ("compat-check.yml", "compat"), ("test-runtime-smoke.yml", "smoke"),
+            },
+        )
+
+    def test_forged_derivation_receipt_fails_before_canonical_generation(self) -> None:
+        module = load_module()
+        binding = self.binding()
+        binding["requiredCheckDerivation"]["requiredContexts"].append("go / forged")
+        binding["requiredContexts"] = binding["requiredCheckDerivation"]["requiredContexts"]
+        self.assert_generation_rejected_without_candidate(module, binding, "derivation receipt|sorted|unique")
+
+    def test_resolve_cli_rejects_caller_authored_required_checks(self) -> None:
+        result = subprocess.run([
+            str(PYTHON), str(SCRIPT), "resolve", "--repo", str(self.repo),
+            "--output", str(self.base / "forbidden.json"), "--repository", REPOSITORY,
+            "--expected-base", self.B, "--app-id", APP["appId"], "--app-slug", APP["appSlug"],
+            "--installation-id", APP["installationId"], "--workflow-sha", NEW_R,
+            "--run-id", "123", "--run-attempt", "1", "--required-check", "go / result",
+        ], text=True, capture_output=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unrecognized arguments", result.stdout + result.stderr)
+        self.assertFalse((self.base / "forbidden.json").exists())
 
     def test_head_lease_race_never_overwrites_moved_head(self) -> None:
         module = load_module()

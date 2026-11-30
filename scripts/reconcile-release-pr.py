@@ -22,8 +22,15 @@ from typing import Any, Iterator
 import yaml
 
 SCRIPT_ROOT = Path(__file__).resolve().parent
+PRODUCER_ROOT = SCRIPT_ROOT.parent
 sys.path.insert(0, str(SCRIPT_ROOT))
 from lib.paths import confined_path  # noqa: E402
+from lib.required_checks import (  # noqa: E402
+    derive_required_checks,
+    matched_ruleset_receipt,
+    require_exact_strict_rulesets,
+    validate_receipt,
+)
 
 
 def load_script(filename: str) -> Any:
@@ -149,26 +156,14 @@ def api_selection_proof(repo: Path, selection: str, raw: Any) -> dict[str, Any]:
 
 
 def require_strict_rulesets(rulesets: list[dict[str, Any]], required_contexts: set[str]) -> dict[str, Any]:
-    if not required_contexts:
-        raise ValueError("relevant required checks must be declared and verified")
-    for ruleset in rulesets:
-        if ruleset.get("enforcement") != "active":
-            continue
-        conditions = ruleset.get("conditions", {}).get("ref_name", {}).get("include", [])
-        if not any(item in {"refs/heads/main", "~DEFAULT_BRANCH"} for item in conditions):
-            continue
-        for rule in ruleset.get("rules", []):
-            if rule.get("type") != "required_status_checks":
-                continue
-            parameters = rule.get("parameters", {})
-            contexts = {item.get("context") for item in parameters.get("required_status_checks", [])}
-            if parameters.get("strict_required_status_checks_policy") is not True:
-                raise ValueError("main required checks do not enforce strict up-to-date freshness")
-            missing = sorted(required_contexts - contexts)
-            if missing:
-                raise ValueError("main protection is missing relevant required checks: " + ", ".join(missing))
-            return ruleset
-    raise ValueError("no active strict main ruleset with the relevant required checks was verified")
+    return require_exact_strict_rulesets(rulesets, required_contexts)
+
+
+def derive_at_revision(repo: Path, revision: str, workflow_sha: str) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="hiroba-required-checks-") as temporary:
+        stage = Path(temporary) / "consumer"
+        archive_tree(repo, revision, stage)
+        return derive_required_checks(stage, PRODUCER_ROOT, workflow_sha)
 
 
 def resolve_release_pr(
@@ -180,7 +175,6 @@ def resolve_release_pr(
     action_pr_number: int | None,
     selection_sha: str = "",
     app: dict[str, Any],
-    required_contexts: set[str],
     workflow_sha: str,
     run_id: str,
     run_attempt: str,
@@ -190,7 +184,11 @@ def resolve_release_pr(
     run_id, run_attempt = validate_run_identity(run_id, run_attempt)
     expected_base = full_sha(expected_base, "event main SHA")
     workflow_sha = full_sha(workflow_sha, "producer workflow SHA")
-    require_strict_rulesets(transport.rulesets(repository), required_contexts)
+    derivation = derive_at_revision(repo, expected_base, workflow_sha)
+    required_contexts = set(derivation["requiredContexts"])
+    matched = require_strict_rulesets(transport.rulesets(repository), required_contexts)
+    derivation["matchedRuleset"] = matched_ruleset_receipt(matched)
+    validate_receipt(derivation)
     candidates = transport.list_release_prs(repository)
     if len(candidates) != 1:
         raise ValueError(f"expected exactly one open Release PR, found {len(candidates)}")
@@ -233,7 +231,8 @@ def resolve_release_pr(
         "selectionProof": proof, "workflowSha": workflow_sha, "runId": run_id, "runAttempt": run_attempt,
         "app": {"appId": APP_ID, "appSlug": APP_SLUG, "installationId": INSTALLATION_ID},
         "tokenScope": {"repository": repository, "permissions": TOKEN_PERMISSIONS},
-        "requiredContexts": sorted(required_contexts), "generator": generator or {}, "deployable": False,
+        "requiredContexts": sorted(required_contexts), "requiredCheckDerivation": derivation,
+        "generator": generator or {}, "deployable": False,
     }
 
 
@@ -582,9 +581,31 @@ def validate_head(repo: Path, binding: dict[str, Any]) -> tuple[str, dict[str, s
     return commits[0], selected
 
 
-def validate_selected_tree(repo: Path, head: str, work: Path) -> dict[str, str]:
+def validate_selected_derivation(
+    selected_tree: Path, binding: dict[str, Any], workflow_sha: str,
+) -> None:
+    receipt = binding.get("requiredCheckDerivation")
+    if not isinstance(receipt, dict):
+        raise ValueError("release PR binding is missing its required-check derivation receipt")
+    validate_receipt(receipt)
+    if "matchedRuleset" not in receipt:
+        raise ValueError("required-check derivation receipt is missing its matched strict ruleset")
+    if receipt["producerWorkflowSha"] != workflow_sha:
+        raise ValueError("required-check derivation receipt has the wrong producer workflow SHA")
+    if binding.get("requiredContexts") != receipt["requiredContexts"]:
+        raise ValueError("release PR binding and derivation receipt required contexts disagree")
+    actual = derive_required_checks(selected_tree, PRODUCER_ROOT, workflow_sha)
+    embedded = {key: value for key, value in receipt.items() if key != "matchedRuleset"}
+    if embedded != actual:
+        raise ValueError("required-check derivation receipt does not match the selected consumer and actual producer jobs")
+
+
+def validate_selected_tree(
+    repo: Path, head: str, work: Path, binding: dict[str, Any], workflow_sha: str,
+) -> dict[str, str]:
     selected_tree = work / "selected"
     archive_tree(repo, head, selected_tree)
+    validate_selected_derivation(selected_tree, binding, workflow_sha)
     config, manifest, _ = SYNC.generate(selected_tree)
     for name, expected in (("release-please-config.json", config), (".release-please-manifest.json", manifest)):
         if (selected_tree / name).read_bytes() != expected.encode("utf-8"):
@@ -672,7 +693,7 @@ def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
     workflow_sha = full_sha(binding.get("workflowSha"), "producer workflow SHA")
     with tempfile.TemporaryDirectory(prefix="hiroba-release-pr-generate-") as temporary:
         work = Path(temporary)
-        selected_versions = validate_selected_tree(repo, head, work)
+        selected_versions = validate_selected_tree(repo, head, work, binding, workflow_sha)
         pre_tree = merge_tree(repo, base, head)
         stage = work / "merge"
         archive_tree(repo, pre_tree, stage)
@@ -694,6 +715,8 @@ def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
             "selectedVersions": selected_versions, "outputs": generated["outputs"], "changedPaths": changed,
             "generator": binding.get("generator", {}), "selectionSha": binding.get("selectionSha", ""),
             "selectionProof": binding["selectionProof"], "deployable": False,
+            "requiredContexts": binding["requiredContexts"],
+            "requiredCheckDerivation": binding["requiredCheckDerivation"],
         }
         if not changed:
             if final_tree != pre_tree:
@@ -777,14 +800,16 @@ def verify_candidate(repo: Path, candidate: dict[str, Any]) -> dict[str, Any]:
     if not candidate.get("current"):
         raise ValueError("a base-moved reconciliation is not current and cannot be verified for merge")
     final_tree = merge_tree(repo, candidate["baseSha"], candidate["headSha"])
+    workflow_sha = full_sha(candidate.get("workflowSha"), "producer workflow SHA")
     if final_tree != candidate["finalMergeTreeSha"]:
         raise ValueError("readback final merge tree differs from the validated tree")
     with tempfile.TemporaryDirectory(prefix="hiroba-release-pr-verify-") as temporary:
         stage = Path(temporary) / "tree"
         archive_tree(repo, final_tree, stage)
+        validate_selected_derivation(stage, candidate, workflow_sha)
         with without_tokens():
             checked = OUTPUTS.reconcile(
-                stage, workflow_sha=candidate["workflowSha"], check=True, **generator_options(candidate),
+                stage, workflow_sha=workflow_sha, check=True, **generator_options(candidate),
             )
     if checked["changedPaths"]:
         raise ValueError("final readback inventory was not a no-op")
@@ -884,7 +909,6 @@ def main() -> int:
     resolve.add_argument("--workflow-sha", required=True)
     resolve.add_argument("--run-id", required=True)
     resolve.add_argument("--run-attempt", required=True)
-    resolve.add_argument("--required-check", action="append", default=[])
     resolve.add_argument("--helm")
     resolve.add_argument("--helm-archive")
     resolve.add_argument("--pins")
@@ -901,8 +925,7 @@ def main() -> int:
                 expected_base=args.expected_base, action_pr_number=args.action_pr_number,
                 selection_sha=args.selection_sha,
                 app={"appId": args.app_id, "appSlug": args.app_slug, "installationId": args.installation_id},
-                required_contexts=set(args.required_check), workflow_sha=args.workflow_sha,
-                run_id=args.run_id, run_attempt=args.run_attempt,
+                workflow_sha=args.workflow_sha, run_id=args.run_id, run_attempt=args.run_attempt,
                 generator={"helm": args.helm, "helmArchive": args.helm_archive, "pins": args.pins},
             )
         elif args.command == "generate":

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
@@ -65,6 +66,8 @@ DECIMAL = re.compile(r"^[0-9]+$")
 SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "HIROBA_APP_TOKEN")
 TOKEN_PERMISSIONS = {"contents": "write", "pull-requests": "write"}
+POST_PUSH_READBACK_DEADLINE_SECONDS = 10.0
+POST_PUSH_READBACK_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
 
 
 def git(repo: Path, *args: str, env: dict[str, str] | None = None, cwd: Path | None = None) -> str:
@@ -761,7 +764,42 @@ def current_pr(transport: Any, repository: str, number: int) -> dict[str, Any]:
     return matching[0]
 
 
-def push_candidate(transport: Any, repo: Path, candidate: dict[str, Any]) -> dict[str, Any]:
+def await_post_push_readback(
+    transport: Any, repo: Path, candidate: dict[str, Any], clock: Any,
+) -> tuple[dict[str, Any], str, str]:
+    deadline = clock.monotonic() + POST_PUSH_READBACK_DEADLINE_SECONDS
+    attempts = 0
+    while True:
+        attempts += 1
+        pr = current_pr(transport, candidate["repository"], candidate["prNumber"])
+        remote_base = transport.remote_sha(repo, "main")
+        remote_head = transport.remote_sha(repo, CANONICAL_BRANCH)
+        pr_base = pr.get("baseSha")
+        pr_head = pr.get("headSha")
+        heads_match = pr_head == candidate["headSha"] and remote_head == candidate["headSha"]
+        bases_agree = pr_base == remote_base
+        if heads_match and bases_agree:
+            # Exact B/B is reconciled; agreement on B2/B2 is a confirmed base move.
+            return pr, remote_base, remote_head
+        now = clock.monotonic()
+        if now >= deadline:
+            raise ValueError(
+                f"post-push readback timeout: attempts={attempts} "
+                f"deadline={POST_PUSH_READBACK_DEADLINE_SECONDS:.1f}s; "
+                f"expected PR base/head={candidate['baseSha']}/{candidate['headSha']}, "
+                f"remote main/canonical={candidate['baseSha']}/{candidate['headSha']}; "
+                f"last PR base/head={pr_base}/{pr_head}, "
+                f"remote main/canonical={remote_base}/{remote_head}"
+            )
+        backoff = POST_PUSH_READBACK_BACKOFF_SECONDS[
+            min(attempts - 1, len(POST_PUSH_READBACK_BACKOFF_SECONDS) - 1)
+        ]
+        clock.sleep(min(backoff, deadline - now))
+
+
+def push_candidate(
+    transport: Any, repo: Path, candidate: dict[str, Any], *, clock: Any = None,
+) -> dict[str, Any]:
     validate_run_identity(candidate.get("runId"), candidate.get("runAttempt"))
     if candidate["status"] == "no-op":
         pr = current_pr(transport, candidate["repository"], candidate["prNumber"])
@@ -787,13 +825,10 @@ def push_candidate(transport: Any, repo: Path, candidate: dict[str, Any]) -> dic
     }
     validate_head(repo, binding)
     transport.push_exact(repo, CANONICAL_BRANCH, candidate["headSha"], candidate["selectedHeadSha"])
-    pr = current_pr(transport, repository, candidate["prNumber"])
-    remote_base = transport.remote_sha(repo, "main")
-    remote_head = transport.remote_sha(repo, CANONICAL_BRANCH)
+    clock = time if clock is None else clock
+    pr, remote_base, remote_head = await_post_push_readback(transport, repo, candidate, clock)
     if remote_base != candidate["baseSha"] or pr.get("baseSha") != candidate["baseSha"]:
         return {**candidate, "status": "base-moved-after-push", "current": False, "observedBaseSha": remote_base}
-    if remote_head != candidate["headSha"] or pr.get("headSha") != candidate["headSha"]:
-        raise ValueError("post-push readback does not equal the exact generated head")
     return {**candidate, "status": "reconciled", "current": True, "remoteHeadSha": remote_head}
 
 

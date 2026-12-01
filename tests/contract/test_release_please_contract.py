@@ -707,11 +707,14 @@ class ReleasePleaseContractTests(unittest.TestCase):
         previous = {name: os.environ.get(name) for name in module.TOKEN_VARIABLES}
         os.environ["GH_TOKEN"] = "local-monitoring-app-token"
         os.environ["HIROBA_APP_TOKEN"] = "local-monitoring-app-token"
+        transport.pr_readbacks = [{"headSha": selection}]
+        transport.remote_readbacks = {release_pr.CANONICAL_BRANCH: [selection]}
+        clock = release_pr.FakeClock()
         try:
             push_status, push_stdout, push_stderr = release_pr.invoke_main(
                 module,
                 "push", "--repo", str(root), "--input", str(candidate_output), "--output", str(pushed_output),
-                transport=transport,
+                transport=transport, clock=clock,
             )
             self.assertEqual(push_status, 0, push_stdout + push_stderr)
             pushed = json.loads(pushed_output.read_text(encoding="utf-8"))
@@ -721,6 +724,13 @@ class ReleasePleaseContractTests(unittest.TestCase):
             self.assertIs(type(pushed["actionPrNumber"]), int)
             self.assertEqual(pushed["selectionSha"], "")
             self.assertEqual(transport.push_count, 1)
+            self.assertEqual(transport.post_push_pr_reads, 2)
+            self.assertEqual(
+                transport.post_push_remote_reads,
+                ["main", release_pr.CANONICAL_BRANCH, "main", release_pr.CANONICAL_BRANCH],
+            )
+            self.assertEqual(clock.sleeps, [0.5])
+            self.assertEqual(clock.now, 0.5)
             self.assertEqual(
                 release_pr.git(remote, "rev-parse", "refs/heads/" + release_pr.CANONICAL_BRANCH),
                 candidate["headSha"],

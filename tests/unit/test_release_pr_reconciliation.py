@@ -306,6 +306,46 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         self.assertEqual(noop["headSha"], candidate["headSha"])
         self.assertEqual(noop["changedPaths"], [])
 
+    def test_fresh_empty_selection_sha_preserves_action_pr_through_push(self) -> None:
+        module = load_module()
+        binding = self.resolve(module, selection_sha="")
+        self.assertEqual(binding["selectionSha"], "")
+        self.assertEqual(binding["actionPrNumber"], 7)
+        self.assertIs(type(binding["actionPrNumber"]), int)
+        with self.assertRaisesRegex(ValueError, "disagrees with the independently resolved PR"):
+            module.resolve_release_pr(
+                self.transport, self.repo, repository=REPOSITORY, expected_base=self.B,
+                action_pr_number=8, selection_sha="", app=APP, workflow_sha=NEW_R,
+                run_id="123", run_attempt="1",
+            )
+
+        candidate = self.generate(module, binding)
+        self.assertEqual(candidate["actionPrNumber"], binding["actionPrNumber"])
+        self.assertIs(type(candidate["actionPrNumber"]), int)
+        for field in (
+            "repository", "prNumber", "baseSha", "workflowSha", "runId", "runAttempt",
+            "app", "tokenScope", "selectionSha", "selectionProof", "generator",
+            "requiredContexts", "requiredCheckDerivation",
+        ):
+            self.assertEqual(candidate[field], binding[field], field)
+        self.assertEqual(candidate["selectedHeadSha"], binding["headSha"])
+
+        without_hint = {key: value for key, value in candidate.items() if key != "actionPrNumber"}
+        with self.assertRaisesRegex(ValueError, "requires a verified reconciliation chain"):
+            module.push_candidate(self.transport, self.repo, without_hint)
+        self.assertEqual(self.transport.push_count, 0)
+
+        pushed = module.push_candidate(self.transport, self.repo, candidate)
+        self.assertEqual(pushed["status"], "reconciled")
+        self.assertTrue(pushed["current"])
+        self.assertEqual(pushed["actionPrNumber"], 7)
+        self.assertEqual(pushed["remoteHeadSha"], candidate["headSha"])
+        self.assertEqual(self.transport.push_count, 1)
+        self.assertEqual(
+            git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"),
+            candidate["headSha"],
+        )
+
     def test_generate_cli_returns_zero_after_creating_valid_commit(self) -> None:
         module = load_module()
         binding = self.resolve(module)

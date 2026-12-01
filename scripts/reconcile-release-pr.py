@@ -708,7 +708,8 @@ def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
         records = [record for record in generated["outputs"] if record["path"] in changed]
         candidate: dict[str, Any] = {
             "schema": "inari.release-pr-reconciliation.v1", "repository": binding["repository"],
-            "prNumber": binding["prNumber"], "baseSha": base, "selectedHeadSha": head,
+            "prNumber": binding["prNumber"], "actionPrNumber": binding.get("actionPrNumber"),
+            "baseSha": base, "selectedHeadSha": head,
             "preGenerationMergeTreeSha": pre_tree, "finalMergeTreeSha": final_tree,
             "workflowSha": workflow_sha, "runId": run_id, "runAttempt": run_attempt,
             "app": binding["app"], "tokenScope": binding["tokenScope"],
@@ -780,6 +781,7 @@ def push_candidate(transport: Any, repo: Path, candidate: dict[str, Any]) -> dic
     binding = {
         "baseSha": candidate["baseSha"], "headSha": candidate["selectedHeadSha"],
         "selectionSha": candidate.get("selectionSha", ""),
+        "actionPrNumber": candidate.get("actionPrNumber"),
         "selectionProof": candidate.get("selectionProof"),
         "generator": candidate.get("generator", {}),
     }

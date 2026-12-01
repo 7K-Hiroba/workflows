@@ -113,17 +113,31 @@ def run_cli(command: str, repo: Path, source: Path, output: Path, *, env=None) -
     )
 
 
-def invoke_main(module, *args: str, transport=None) -> tuple[int, str, str]:
+def invoke_main(module, *args: str, transport=None, clock=None) -> tuple[int, str, str]:
     stdout = io.StringIO()
     stderr = io.StringIO()
     with (
         mock.patch.object(sys, "argv", [str(SCRIPT), *args]),
         mock.patch.object(module, "GitHubTransport", return_value=transport),
+        mock.patch.object(module, "time", clock, create=True) if clock is not None else contextlib.nullcontext(),
         contextlib.redirect_stdout(stdout),
         contextlib.redirect_stderr(stderr),
     ):
         status = module.main()
     return status, stdout.getvalue(), stderr.getvalue()
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
 
 
 class FakeTransport:
@@ -138,10 +152,21 @@ class FakeTransport:
         self.push_count = 0
         self.commit_proofs = {}
         self.commit_proof_calls = []
+        self.pr_readbacks = []
+        self.remote_readbacks = {}
+        self.steady_pr_readback = {}
+        self.steady_remote_readback = {}
+        self.post_push_pr_reads = 0
+        self.post_push_remote_reads = []
 
     def list_release_prs(self, repository: str) -> list[dict]:
         assert repository == self.repository
-        return [self.pr] if self.pr.get("state", "open") == "open" else []
+        pr = self.pr
+        if self.push_count:
+            self.post_push_pr_reads += 1
+            override = self.pr_readbacks.pop(0) if self.pr_readbacks else self.steady_pr_readback
+            pr = {**pr, **override}
+        return [pr] if pr.get("state", "open") == "open" else []
 
     def rulesets(self, repository: str) -> list[dict]:
         return [{
@@ -167,6 +192,13 @@ class FakeTransport:
         return self.commit_proofs.get(sha, api_commit(sha))
 
     def remote_sha(self, repo: Path, ref: str) -> str:
+        if self.push_count:
+            self.post_push_remote_reads.append(ref)
+            queued = self.remote_readbacks.get(ref, [])
+            if queued:
+                return queued.pop(0)
+            if ref in self.steady_remote_readback:
+                return self.steady_remote_readback[ref]
         return git(self.remote, "rev-parse", "refs/heads/" + ref)
 
     def push_exact(self, repo: Path, branch: str, head: str, expected: str) -> None:
@@ -305,6 +337,111 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         self.assertEqual(noop["status"], "no-op")
         self.assertEqual(noop["headSha"], candidate["headSha"])
         self.assertEqual(noop["changedPaths"], [])
+
+    def assert_stale_post_push_readback_recovers(self, *, stale_pr: bool, stale_remote: bool) -> None:
+        module = load_module()
+        candidate = self.generate(module)
+        if stale_pr:
+            self.transport.pr_readbacks = [{"headSha": self.S}]
+        if stale_remote:
+            self.transport.remote_readbacks = {CANONICAL_BRANCH: [self.S]}
+        clock = FakeClock()
+
+        with mock.patch.object(module, "time", clock, create=True):
+            pushed = module.push_candidate(self.transport, self.repo, candidate)
+
+        self.assertEqual(pushed["status"], "reconciled")
+        self.assertTrue(pushed["current"])
+        self.assertEqual(pushed["remoteHeadSha"], candidate["headSha"])
+        self.assertEqual(self.transport.push_count, 1)
+        self.assertEqual(self.transport.post_push_pr_reads, 2)
+        self.assertEqual(
+            self.transport.post_push_remote_reads,
+            ["main", CANONICAL_BRANCH, "main", CANONICAL_BRANCH],
+        )
+        self.assertEqual(clock.sleeps, [0.5])
+        self.assertEqual(clock.now, 0.5)
+        verified = module.verify_candidate(self.repo, pushed)
+        self.assertEqual(verified["check"], "passed")
+        self.assertEqual(verified["readback"], "passed")
+
+    def test_post_push_stale_pr_readback_recovers_without_another_push(self) -> None:
+        self.assert_stale_post_push_readback_recovers(stale_pr=True, stale_remote=False)
+
+    def test_post_push_stale_remote_readback_recovers_without_another_push(self) -> None:
+        self.assert_stale_post_push_readback_recovers(stale_pr=False, stale_remote=True)
+
+    def assert_post_push_timeout(
+        self, *, pr_override=None, remote_override=None, move_head: bool = False,
+    ) -> None:
+        module = load_module()
+        candidate = self.generate(module)
+        clock = FakeClock()
+        pr_observation = {"baseSha": self.B, "headSha": candidate["headSha"]}
+        remote_observation = {"main": self.B, CANONICAL_BRANCH: candidate["headSha"]}
+        if move_head:
+            result = subprocess.run(
+                ["git", "-C", str(self.repo), "commit-tree", candidate["finalMergeTreeSha"], "-p", candidate["headSha"]],
+                input="chore: externally moved release head\n", text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            moved = result.stdout.strip()
+
+            def move_after_push():
+                git(self.repo, "push", "--force", "origin", moved + ":refs/heads/" + CANONICAL_BRANCH)
+                self.pr["headSha"] = moved
+
+            self.transport.after_push = move_after_push
+            pr_observation["headSha"] = moved
+            remote_observation[CANONICAL_BRANCH] = moved
+        else:
+            self.transport.steady_pr_readback = pr_override or {}
+            self.transport.steady_remote_readback = remote_override or {}
+            pr_observation.update(pr_override or {})
+            remote_observation.update(remote_override or {})
+        source = self.base / "post-push-timeout-candidate.json"
+        output = self.base / "post-push-timeout-output.json"
+        write_json(source, candidate)
+
+        status, stdout, stderr = invoke_main(
+            module,
+            "push", "--repo", str(self.repo), "--input", str(source), "--output", str(output),
+            transport=self.transport, clock=clock,
+        )
+
+        expected = (
+            "post-push readback timeout: attempts=8 deadline=10.0s; "
+            f"expected PR base/head={self.B}/{candidate['headSha']}, "
+            f"remote main/canonical={self.B}/{candidate['headSha']}; "
+            f"last PR base/head={pr_observation['baseSha']}/{pr_observation['headSha']}, "
+            f"remote main/canonical={remote_observation['main']}/{remote_observation[CANONICAL_BRANCH]}"
+        )
+        self.assertEqual(status, 1, stdout + stderr)
+        self.assertEqual(stdout, "")
+        self.assertEqual(stderr, "::error::" + expected + "\n")
+        self.assertFalse(output.exists())
+        self.assertEqual(self.transport.push_count, 1)
+        self.assertEqual(self.transport.post_push_pr_reads, 8)
+        self.assertEqual(
+            self.transport.post_push_remote_reads,
+            ["main", CANONICAL_BRANCH] * 8,
+        )
+        self.assertEqual(clock.sleeps, [0.5, 1.0, 2.0, 2.0, 2.0, 2.0, 0.5])
+        self.assertEqual(clock.now, 10.0)
+        expected_remote = remote_observation[CANONICAL_BRANCH] if move_head else candidate["headSha"]
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/" + CANONICAL_BRANCH), expected_remote)
+
+    def test_post_push_persistent_pr_mismatch_reports_attempts_and_deadline(self) -> None:
+        self.assert_post_push_timeout(pr_override={"headSha": self.S})
+
+    def test_post_push_persistent_remote_mismatch_reports_attempts_and_deadline(self) -> None:
+        self.assert_post_push_timeout(remote_override={CANONICAL_BRANCH: self.S})
+
+    def test_post_push_wrong_base_reports_attempts_and_deadline(self) -> None:
+        self.assert_post_push_timeout(pr_override={"baseSha": "0" * 40})
+
+    def test_post_push_moved_head_reports_attempts_and_deadline_without_rollback(self) -> None:
+        self.assert_post_push_timeout(move_head=True)
 
     def test_fresh_empty_selection_sha_preserves_action_pr_through_push(self) -> None:
         module = load_module()

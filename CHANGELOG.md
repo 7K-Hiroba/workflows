@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.2](https://github.com/7K-Hiroba/workflows/compare/v2.3.1...v2.3.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* preserve action PR through reconciliation ([#68](https://github.com/7K-Hiroba/workflows/issues/68)) ([76c6a04](https://github.com/7K-Hiroba/workflows/commit/76c6a042f60c133ab43cf1e864237ec7a43207cc))
+
 ## [2.3.1](https://github.com/7K-Hiroba/workflows/compare/v2.3.0...v2.3.1) (2026-11-30)
 
 

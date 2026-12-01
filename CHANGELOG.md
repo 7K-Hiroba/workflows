@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.3](https://github.com/7K-Hiroba/workflows/compare/v2.3.2...v2.3.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* poll release PR post-push readback ([#70](https://github.com/7K-Hiroba/workflows/issues/70)) ([aa0f525](https://github.com/7K-Hiroba/workflows/commit/aa0f5256230dff1210e5ec75a4d62d05f3f713ee))
+
 ## [2.3.2](https://github.com/7K-Hiroba/workflows/compare/v2.3.1...v2.3.2) (2026-12-01)
 
 

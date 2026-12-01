@@ -646,10 +646,13 @@ class ReleasePleaseContractTests(unittest.TestCase):
         module = release_pr.load_module()
         binding = module.resolve_release_pr(
             transport, root, repository=repository, expected_base=base, action_pr_number=17,
-            selection_sha=selection, app=release_pr.APP, workflow_sha=CURRENT_WORKFLOW_SHA,
+            selection_sha="", app=release_pr.APP, workflow_sha=CURRENT_WORKFLOW_SHA,
             run_id="46488215517", run_attempt="3",
         )
         self.assertEqual(binding["selectionProof"], release_pr.selection_proof(selection))
+        self.assertEqual(binding["selectionSha"], "")
+        self.assertEqual(binding["actionPrNumber"], 17)
+        self.assertIs(type(binding["actionPrNumber"]), int)
         self.assertEqual(binding["requiredContexts"], sorted(required_checks.MONITORING))
         self.assertEqual(binding["tokenScope"], {
             "repository": repository, "permissions": {"contents": "write", "pull-requests": "write"},
@@ -714,6 +717,9 @@ class ReleasePleaseContractTests(unittest.TestCase):
             pushed = json.loads(pushed_output.read_text(encoding="utf-8"))
             self.assertEqual(pushed["status"], "reconciled")
             self.assertTrue(pushed["current"])
+            self.assertEqual(pushed["actionPrNumber"], binding["actionPrNumber"])
+            self.assertIs(type(pushed["actionPrNumber"]), int)
+            self.assertEqual(pushed["selectionSha"], "")
             self.assertEqual(transport.push_count, 1)
             self.assertEqual(
                 release_pr.git(remote, "rev-parse", "refs/heads/" + release_pr.CANONICAL_BRANCH),

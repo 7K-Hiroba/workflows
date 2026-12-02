@@ -4,6 +4,7 @@ on:
     inputs:
       root: {type: string, default: .}
       source-sha: {type: string, default: ""}
+      budget-deadline: {type: string, default: ""}
       registry: {type: string, default: ""}
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
@@ -34,7 +35,8 @@ jobs:
           set -euo pipefail
           args=(--root "consumer/${{ inputs.root }}")
           if [[ -n "$REGISTRY" ]]; then args+=(--registry "$REGISTRY"); fi
-          python3 .hiroba/workflows/scripts/validate-repository.py "${args[@]}"
+          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 30 -- \
+            python3 .hiroba/workflows/scripts/validate-repository.py "${args[@]}"
       - name: Compute checksum-verified Helm cache key
         id: tools-key
         run: echo "key=$(.hiroba/workflows/scripts/install-ci-tools.sh --cache-key helm)" >> "$GITHUB_OUTPUT"
@@ -55,12 +57,14 @@ jobs:
           if [[ "$PRODUCER_REPOSITORY" == 7K-Hiroba/workflows && "$CONSUMER_ROOT" == tests/fixtures/* ]]; then
             args+=(--producer-fixture)
           fi
-          python3 .hiroba/workflows/scripts/reconcile-release-outputs.py "${args[@]}" \
+          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 60 -- \
+            python3 .hiroba/workflows/scripts/reconcile-release-outputs.py "${args[@]}" \
             --workflow-sha "${{ job.workflow_sha }}" --helm "${{ runner.temp }}/hiroba-bin/helm" --helm-archive "$archive"
   result:
     if: always()
     needs: [validate]
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     outputs: {status: "${{ steps.result.outputs.status }}"}
     steps:
       - id: result

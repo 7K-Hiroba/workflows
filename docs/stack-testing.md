@@ -47,7 +47,7 @@ The installer caches only immutable downloaded tool/archive content under a key 
 
 ## Lifecycle and diagnostics
 
-`test-stack.yml` validates before setup, creates one unique kind cluster, installs only declared profiles, runs install and then upgrade against that same cluster, and emits evidence on both success and failure. Setup/readiness and phases are bounded. The job has a 45-minute hard limit. Failure collects consumer and generic diagnostics; every exit stops port-forwards and attempts cluster deletion.
+`test-stack.yml` validates before setup, creates one unique kind cluster, installs only declared profiles, runs install and then upgrade against that same cluster, and emits evidence on both success and failure. Setup/readiness and phases are bounded. The job has a 30-minute backstop and its runner also receives the coordinated release's remaining-deadline process guard; neither is a fresh allowance. Failure collects consumer and generic diagnostics; every exit stops port-forwards and attempts cluster deletion.
 
 Covered charts still run lint/schema/locked-dependency/render checks but skip duplicate kind installation. Covered KRO packages skip the separate package kind matrix. Argo runtime smoke remains a separate suite and fresh cluster; it never shares stack state.
 

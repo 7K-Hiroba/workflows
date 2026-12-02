@@ -14,23 +14,75 @@ on:
       environment: {type: string, default: release}
       evidence-name: {type: string, default: release-test-evidence}
       required-lanes: {type: string, default: chart}
+      budget-deadline: {type: string, default: ""}
+      approval-required: {type: boolean, default: true}
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
 permissions: {contents: read}
 jobs:
+  budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {contents: read}
+    outputs: {deadline: "${{ steps.budget.outputs.deadline }}"}
+    steps:
+      - id: budget
+        run: |
+          set -euo pipefail
+          now=$(date +%s)
+          deadline="${{ inputs.budget-deadline }}"
+          if [[ -z "$deadline" ]]; then deadline=$((now + 1800)); fi
+          [[ "$deadline" =~ ^[0-9]+$ ]] || exit 2
+          (( deadline > now && deadline <= now + 1800 )) || { echo "invalid or exhausted parent deadline" >&2; exit 1; }
+          echo "deadline=$deadline" >> "$GITHUB_OUTPUT"
   test:
+    if: inputs.standalone
+    needs: [budget]
     uses: $/.github/workflows/ci-chart.yml
-    with: {root: "${{ inputs.root }}", source-sha: "${{ inputs.source-sha }}", upload-lifecycle-evidence: "${{ inputs.standalone }}"}
+    with: {root: "${{ inputs.root }}", source-sha: "${{ inputs.source-sha }}", upload-lifecycle-evidence: true, budget-deadline: "${{ needs.budget.outputs.deadline }}"}
   stack:
     if: inputs.standalone
+    needs: [budget]
     uses: $/.github/workflows/test-stack.yml
-    with: {root: "${{ inputs.root }}", source-sha: "${{ inputs.source-sha }}"}
-  publish:
-    needs: [test, stack]
-    if: always() && needs.test.outputs.status == 'success' && (inputs.standalone == false || needs.stack.outputs.status == 'success')
+    with: {root: "${{ inputs.root }}", source-sha: "${{ inputs.source-sha }}", budget-deadline: "${{ needs.budget.outputs.deadline }}"}
+  ready:
+    needs: [budget, test, stack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {contents: read}
+    outputs: {wait-start: "${{ steps.ready.outputs.wait-start }}", deadline: "${{ steps.ready.outputs.deadline }}"}
+    steps:
+      - id: ready
+        run: |
+          now=$(date +%s)
+          (( ${{ needs.budget.outputs.deadline }} > now )) || exit 1
+          echo "wait-start=$now" >> "$GITHUB_OUTPUT"
+          echo "deadline=${{ needs.budget.outputs.deadline }}" >> "$GITHUB_OUTPUT"
+  approval:
+    needs: [ready]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: ${{ inputs.environment }}
+    environment: ${{ inputs.approval-required && inputs.environment || '' }}
+    permissions: {contents: read}
+    outputs: {deadline: "${{ steps.approval.outputs.deadline }}"}
+    steps:
+      - id: approval
+        run: |
+          set -euo pipefail
+          now=$(date +%s)
+          deadline=${{ needs.ready.outputs.deadline }}
+          if [[ "${{ inputs.approval-required }}" == true ]]; then
+            remaining=$(( deadline - ${{ needs.ready.outputs.wait-start }} ))
+            (( remaining > 0 )) || exit 1
+            deadline=$(( now + remaining ))
+          fi
+          (( deadline > now && deadline <= now + 1800 )) || exit 1
+          echo "deadline=$deadline" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: [budget, test, stack, ready, approval]
+    if: always() && needs.budget.result == 'success' && (inputs.standalone == false || (needs.test.outputs.status == 'success' && needs.stack.outputs.status == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions: {contents: read, packages: write, id-token: write, attestations: write, actions: read, artifact-metadata: write}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -71,7 +123,11 @@ jobs:
           CHART_LIFECYCLE_LANE: "${{ steps.evidence-plan.outputs.chart-lifecycle-lane }}"
         run: |
           mkdir -p evidence
-          jq -n --arg sourceSha "${{ inputs.source-sha }}" '{schema:"inari.lane-result.v1",lane:"chart",status:"passed",sourceSha:$sourceSha}' > evidence/chart.json
+          if [[ "$STANDALONE" == true ]]; then
+            jq -n --arg sourceSha "${{ inputs.source-sha }}" '{schema:"inari.lane-result.v1",lane:"chart",status:"passed",sourceSha:$sourceSha}' > evidence/chart.json
+          else
+            [[ -f evidence/chart.json ]] || { echo "missing coordinated chart evidence: evidence/chart.json" >&2; exit 2; }
+          fi
           if [[ " $REQUIRED_LANES " == *" stack-lifecycle "* ]]; then
             if [[ "$STANDALONE" == true ]]; then
               source=stack-lifecycle-evidence/evidence/stack-lifecycle.json
@@ -90,6 +146,17 @@ jobs:
               [[ -f "evidence/${CHART_LIFECYCLE_LANE}.json" ]] || { echo "missing aggregated chart lifecycle evidence: ${CHART_LIFECYCLE_LANE}" >&2; exit 2; }
             fi
           fi
+      - name: Verify reusable publisher OIDC before any registry mutation or signing
+        env:
+          PRODUCER_REPOSITORY: 7K-Hiroba/workflows
+          SOURCE_REPOSITORY: "${{ github.repository }}"
+          WORKFLOW_SHA: "${{ job.workflow_sha }}"
+          WORKFLOW_PATH: "${{ job.workflow_file_path }}"
+          EXPECTED_PUBLISHER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release-chart\\.yml@${{ job.workflow_sha }}$"
+        run: |
+          python3 .hiroba/workflows/scripts/check-publisher-identity.py \
+            --producer-repository "$PRODUCER_REPOSITORY" --source-repository "$SOURCE_REPOSITORY" \
+            --workflow-sha "$WORKFLOW_SHA" --workflow-path "$WORKFLOW_PATH" --expected-publisher "$EXPECTED_PUBLISHER"
       - name: Log in to GHCR
         env: {TOKEN: "${{ secrets.GITHUB_TOKEN }}"}
         run: echo "$TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
@@ -117,7 +184,8 @@ jobs:
           app=$(python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["app"])' "consumer/${{ inputs.root }}/.hiroba.yaml")
           tier=$(python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["trustTier"])' "consumer/${{ inputs.root }}/.hiroba.yaml")
           output="evidence/artifact-chart-${{ inputs.chart }}.json"
-          .hiroba/workflows/scripts/release-chart.sh --root "consumer/${{ inputs.root }}" \
+          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.approval.outputs.deadline }}" --reservation-seconds 60 -- \
+            .hiroba/workflows/scripts/release-chart.sh --root "consumer/${{ inputs.root }}" \
             --chart "${{ inputs.chart }}" --version "$version" \
             --repository-base "${{ inputs.registry-prefix }}/$app/charts" --source-sha "${{ inputs.source-sha }}" \
             --repair "${{ inputs.repair }}" --channel "$channel" --output "$output"
@@ -147,7 +215,9 @@ jobs:
           EVIDENCE_DIR: evidence
           REQUIRED_LANES: "${{ steps.evidence-plan.outputs.required-lanes }}"
           PREDICATE_OUT: "evidence/test-chart-${{ inputs.chart }}.json"
-        run: .hiroba/workflows/scripts/sign-and-attest.sh
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.approval.outputs.deadline }}" --reservation-seconds 60 -- .hiroba/workflows/scripts/sign-and-attest.sh
+      - name: Reserve remaining budget before registry provenance attestation
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.approval.outputs.deadline }}" --reservation-seconds 30 -- true
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-name: "${{ inputs.registry-prefix }}/${{ steps.publish.outputs.app }}/charts/${{ inputs.chart }}"
@@ -164,29 +234,32 @@ jobs:
           SOURCE_SHA: "${{ inputs.source-sha }}"
           WORKFLOW_SHA: "${{ job.workflow_sha }}"
           REQUIRED_LANES: "${{ steps.evidence-plan.outputs.required-lanes }}"
-          EXPECTED_PUBLISHER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release-chart\\.yml@${{ github.ref }}$"
+          EXPECTED_PUBLISHER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release-chart\\.yml@${{ job.workflow_sha }}$"
           WORKFLOW_PATH: "${{ job.workflow_file_path }}"
           RELEASE_TAG: "${{ steps.publish.outputs.release-tag }}"
           VERIFICATION_RECEIPT: "evidence/receipt-chart-${{ inputs.chart }}.json"
-        run: .hiroba/workflows/scripts/verify-release.sh
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.approval.outputs.deadline }}" --reservation-seconds 60 -- .hiroba/workflows/scripts/verify-release.sh
       - run: python3 .hiroba/workflows/scripts/mark-artifact-verified.py --artifact "evidence/artifact-chart-${{ inputs.chart }}.json" --receipt "evidence/receipt-chart-${{ inputs.chart }}.json" --predicate "evidence/test-chart-${{ inputs.chart }}.json"
       - name: Verify packaged chart by exact version and digest
         run: |
-          helm show chart "oci://${{ inputs.registry-prefix }}/${{ steps.publish.outputs.app }}/charts/${{ inputs.chart }}" --version "${{ steps.publish.outputs.version }}" >/dev/null
-          crane digest "${{ inputs.registry-prefix }}/${{ steps.publish.outputs.app }}/charts/${{ inputs.chart }}:${{ steps.publish.outputs.version }}" | grep -Fx "${{ steps.publish.outputs.digest }}"
+          guard=(python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.approval.outputs.deadline }}" --reservation-seconds 30 --)
+          "${guard[@]}" helm show chart "oci://${{ inputs.registry-prefix }}/${{ steps.publish.outputs.app }}/charts/${{ inputs.chart }}" --version "${{ steps.publish.outputs.version }}" >/dev/null
+          # shellcheck disable=SC2016 # digest/ref are child argv, not local expansions
+          "${guard[@]}" bash -o pipefail -c 'crane digest "$1" | grep -Fx "$2"' _ "${{ inputs.registry-prefix }}/${{ steps.publish.outputs.app }}/charts/${{ inputs.chart }}:${{ steps.publish.outputs.version }}" "${{ steps.publish.outputs.digest }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: {name: "artifact-chart-${{ inputs.chart }}", path: "evidence/artifact-chart-${{ inputs.chart }}.json", retention-days: 30}
   result:
     if: always()
-    needs: [test, stack, publish]
+    needs: [budget, test, stack, publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     outputs: {status: "${{ steps.result.outputs.status }}"}
     steps:
       - id: result
         env: {TEST: "${{ needs.test.outputs.status }}", STACK: "${{ needs.stack.outputs.status }}", PUBLISH: "${{ needs.publish.result }}", STANDALONE: "${{ inputs.standalone }}"}
         run: |
           status=success
-          [[ "$TEST" == success && "$PUBLISH" == success ]] || status=failure
-          [[ "$STANDALONE" != true || "$STACK" == success ]] || status=failure
+          [[ "$PUBLISH" == success ]] || status=failure
+          [[ "$STANDALONE" != true || "$TEST" == success && "$STACK" == success ]] || status=failure
           echo "status=$status" >> "$GITHUB_OUTPUT"
           [[ "$status" == success ]] || exit 1

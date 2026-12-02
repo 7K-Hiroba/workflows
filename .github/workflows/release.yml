@@ -9,13 +9,89 @@ on:
       rehearsal: {type: boolean, default: false}
       registry-prefix: {type: string, default: ghcr.io/7k-hiroba}
       environment: {type: string, default: release}
+      budget-started-at: {type: string, default: "", description: Recorded parent budget start for the single external contract}
     secrets:
       release-private-key: {required: false}
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
+      budget-artifact: {value: "${{ jobs.result.outputs.budget-artifact }}"}
+      channel-reconciliation-artifact: {value: "${{ jobs.result.outputs.channel-reconciliation-artifact }}"}
 permissions: {contents: write, actions: read, packages: write, id-token: write, attestations: write, artifact-metadata: write}
 jobs:
+  budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {contents: read}
+    outputs:
+      started-at: "${{ steps.clock.outputs.started-at }}"
+      source-sha: "${{ steps.resolve.outputs.source-sha }}"
+      deadline: "${{ steps.budget.outputs.deadline }}"
+    steps:
+      - id: clock
+        env: {PARENT_STARTED_AT: "${{ inputs.budget-started-at }}"}
+        run: |
+          set -euo pipefail
+          started_at="$PARENT_STARTED_AT"
+          if [[ -z "$started_at" ]]; then started_at=$(date +%s); fi
+          [[ "$started_at" =~ ^[0-9]+$ ]] || { echo "invalid parent budget start" >&2; exit 2; }
+          echo "started-at=$started_at" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {path: consumer, fetch-depth: 0}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - id: resolve
+        env: {REPAIR_TAG: "${{ inputs.repair_tag }}"}
+        run: |
+          set -euo pipefail
+          source_sha="$GITHUB_SHA"
+          if [[ -n "$REPAIR_TAG" ]]; then source_sha=$(git -C consumer rev-parse "refs/tags/$REPAIR_TAG^{commit}"); fi
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || exit 2
+          echo "source-sha=$source_sha" >> "$GITHUB_OUTPUT"
+      - id: budget
+        run: |
+          set -euo pipefail
+          result=$(python3 .hiroba/workflows/scripts/release-budget.py init --state budget/state.json \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --source-sha "${{ steps.resolve.outputs.source-sha }}" --workflow-sha "${{ job.workflow_sha }}" \
+            --started-at "${{ steps.clock.outputs.started-at }}")
+          echo "deadline=$(jq -r .deadlineEpoch <<< "$result")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap"
+          path: budget/state.json
+          if-no-files-found: error
+          retention-days: 30
+  watchdog:
+    needs: [budget]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {contents: read, actions: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap", path: budget}
+      - id: watch
+        continue-on-error: true
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          python3 .hiroba/workflows/scripts/release-budget.py watch --state budget/state.json \
+            --repository "${{ github.repository }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --required-job plan --required-job evidence --required-job protected-approval \
+            --required-job publish-start --required-job publish-result --required-job indexes-start --required-job indexes-result \
+            --required-job channels --required-job finalize --required-job edge-release \
+            --protected-job protected-approval --ignored-job watchdog --ignored-job result \
+            --output budget/terminal.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-terminal"
+          path: budget/terminal.json
+          if-no-files-found: error
+          retention-days: 30
+      - run: '[[ "${{ steps.watch.outcome }}" == success ]]'
   plan:
+    needs: [budget]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -43,6 +119,7 @@ jobs:
       smoke-version: "${{ steps.plan.outputs.smoke-version }}"
       source-sha: "${{ steps.plan.outputs.source-sha }}"
       app: "${{ steps.plan.outputs.app }}"
+      budget-deadline: "${{ needs.budget.outputs.deadline }}"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: {path: consumer, fetch-depth: 0}
@@ -51,6 +128,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with: {python-version: "3.11"}
       - run: pip install --requirement .hiroba/workflows/requirements-dev.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap", path: budget}
+      - id: budget-begin
+        run: |
+          python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --source-sha "${{ needs.budget.outputs.source-sha }}" --workflow-sha "${{ job.workflow_sha }}" \
+            --stage plan --reservation-seconds 60
       - id: plan
         env: {GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}", REPAIR_TAG: "${{ inputs.repair_tag }}"}
         run: |
@@ -68,7 +153,8 @@ jobs:
             git -C consumer diff --name-only HEAD^ HEAD > changed.txt 2>/dev/null || true
             args+=(--changed-files changed.txt)
           fi
-          python3 .hiroba/workflows/scripts/prepare-release-plan.py "${args[@]}" > plan.json
+          python3 .hiroba/workflows/scripts/release-budget.py exec --state budget/state.json --reservation-seconds 60 -- \
+            python3 .hiroba/workflows/scripts/prepare-release-plan.py "${args[@]}" > plan.json
           if [[ "${{ inputs.edge }}" == true ]]; then
             cp plan.json edge-plan.json
             while read -r path; do
@@ -117,52 +203,85 @@ jobs:
             echo "smoke-version=$(jq -r 'first(.publishComponents[] | select(.kind == "smoke") | .version) // ""' plan.json)"
             echo "source-sha=$source_sha"
             echo "app=$(jq -r .app plan.json)"
+            echo "budget-deadline=${{ needs.budget.outputs.deadline }}"
           } >> "$GITHUB_OUTPUT"
+      - id: budget-finish
+        if: always()
+        env: {PLAN_OUTCOME: "${{ steps.plan.outcome }}"}
+        run: |
+          status=failed
+          [[ "$PLAN_OUTCOME" != success ]] || status=passed
+          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage plan --status "$status" --output budget/plan.json
+      - id: budget-schedule
+        if: steps.plan.outcome == 'success' && steps.budget-finish.outcome == 'success'
+        run: |
+          set -euo pipefail
+          args=(--state budget/state.json --stage-reservation plan=60)
+          if [[ "$(jq -r .shouldPublish plan.json)" == true ]]; then
+            publish_count=$(jq -r '.publishComponents | length' plan.json)
+            publish_seconds=$((300 + 30 * publish_count))
+            args+=(--stage-reservation evidence=600 --stage-reservation "publish=$publish_seconds")
+            if [[ -z "${{ inputs.repair_tag }}" ]]; then
+              args+=(--stage-reservation indexes=120 --stage-reservation channels=120)
+              if [[ "${{ inputs.rehearsal }}" == false && ( "${{ inputs.edge }}" == true || "$(jq -r .count plan.json)" != 0 ) ]]; then
+                args+=(--stage-reservation finalize=120)
+              fi
+            fi
+          fi
+          args+=(--stage-reservation result=60)
+          python3 .hiroba/workflows/scripts/release-budget.py schedule "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-plan"
+          path: budget
+          if-no-files-found: error
+          retention-days: 30
   validate:
     if: needs.plan.outputs.should-publish == 'true'
     needs: [plan]
     uses: $/.github/workflows/validate-packages.yml
-    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}"}
+    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}", budget-deadline: "${{ needs.plan.outputs.budget-deadline }}"}
   packages:
     if: needs.plan.outputs.should-publish == 'true' && needs.plan.outputs.has-packages == 'true'
     needs: [plan]
     uses: $/.github/workflows/test-packages.yml
-    with: {root: "${{ inputs.root }}", all: true, source-sha: "${{ needs.plan.outputs.source-sha }}"}
+    with: {root: "${{ inputs.root }}", all: true, source-sha: "${{ needs.plan.outputs.source-sha }}", budget-deadline: "${{ needs.plan.outputs.budget-deadline }}"}
   go:
     if: needs.plan.outputs.should-publish == 'true' && needs.plan.outputs.has-extension == 'true'
     needs: [plan]
     uses: $/.github/workflows/ci-go-extension.yml
-    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}"}
+    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}", budget-deadline: "${{ needs.plan.outputs.budget-deadline }}"}
   ui:
     if: needs.plan.outputs.should-publish == 'true' && needs.plan.outputs.has-ui == 'true'
     needs: [plan]
     uses: $/.github/workflows/ci-ui-extension.yml
-    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}"}
+    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}", budget-deadline: "${{ needs.plan.outputs.budget-deadline }}"}
   chart:
     if: needs.plan.outputs.should-publish == 'true' && needs.plan.outputs.has-chart == 'true'
     needs: [plan]
     uses: $/.github/workflows/ci-chart.yml
-    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}"}
+    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}", budget-deadline: "${{ needs.plan.outputs.budget-deadline }}"}
   observability:
     if: needs.plan.outputs.should-publish == 'true' && needs.plan.outputs.has-observability == 'true'
     needs: [plan]
     uses: $/.github/workflows/test-observability.yml
-    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}"}
+    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}", budget-deadline: "${{ needs.plan.outputs.budget-deadline }}"}
   compat:
     if: needs.plan.outputs.should-publish == 'true' && (needs.plan.outputs.has-extension == 'true' || needs.plan.outputs.has-ui == 'true')
     needs: [plan]
     uses: $/.github/workflows/compat-check.yml
-    with: {root: "${{ inputs.root }}", mode: release, source-sha: "${{ needs.plan.outputs.source-sha }}"}
+    with: {root: "${{ inputs.root }}", mode: release, source-sha: "${{ needs.plan.outputs.source-sha }}", budget-deadline: "${{ needs.plan.outputs.budget-deadline }}"}
   runtime:
     if: needs.plan.outputs.should-publish == 'true' && needs.plan.outputs.has-smoke == 'true'
     needs: [plan]
     uses: $/.github/workflows/test-runtime-smoke.yml
-    with: {root: "${{ inputs.root }}", mode: local, profile: ci, source-sha: "${{ needs.plan.outputs.source-sha }}"}
+    with: {root: "${{ inputs.root }}", mode: local, profile: ci, source-sha: "${{ needs.plan.outputs.source-sha }}", budget-deadline: "${{ needs.plan.outputs.budget-deadline }}"}
   stack:
     if: needs.plan.outputs.should-publish == 'true' && needs.plan.outputs.has-stack-test == 'true'
     needs: [plan]
     uses: $/.github/workflows/test-stack.yml
-    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}"}
+    with: {root: "${{ inputs.root }}", source-sha: "${{ needs.plan.outputs.source-sha }}", budget-deadline: "${{ needs.plan.outputs.budget-deadline }}"}
   evidence:
     if: always() && needs.plan.outputs.should-publish == 'true'
     needs: [plan, validate, packages, go, ui, chart, observability, compat, runtime, stack]
@@ -174,6 +293,14 @@ jobs:
         with: {path: consumer, ref: "${{ needs.plan.outputs.source-sha }}"}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-plan", path: budget}
+      - id: budget-begin
+        run: |
+          python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --source-sha "${{ needs.plan.outputs.source-sha }}" --workflow-sha "${{ job.workflow_sha }}" \
+            --stage evidence --reservation-seconds 600
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.compat.outputs.status != ''
         with: {name: compatibility-evidence, path: .}
@@ -219,21 +346,90 @@ jobs:
           if [[ "$HAS_STACK" == true ]]; then
             cp stack-lifecycle-evidence/evidence/stack-lifecycle.json evidence/stack-lifecycle.json
           fi
-          python3 .hiroba/workflows/scripts/collect-release-evidence.py "${args[@]}"
+          python3 .hiroba/workflows/scripts/release-budget.py exec --state budget/state.json --reservation-seconds 60 -- \
+            python3 .hiroba/workflows/scripts/collect-release-evidence.py "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with: {name: release-test-evidence, path: evidence, retention-days: 30, if-no-files-found: ignore}
-      - id: result
+      - id: budget-finish
         if: always()
         env: {COLLECT: "${{ steps.collect.outcome }}"}
         run: |
+          status=failed
+          [[ "$COLLECT" != success ]] || status=passed
+          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage evidence --status "$status" --output budget/evidence.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-evidence"
+          path: budget
+          if-no-files-found: error
+          retention-days: 30
+      - id: result
+        if: always()
+        env: {COLLECT: "${{ steps.collect.outcome }}", BUDGET_BEGIN: "${{ steps.budget-begin.outcome }}", BUDGET_FINISH: "${{ steps.budget-finish.outcome }}"}
+        run: |
           status=success
-          [[ "$COLLECT" == success ]] || status=failure
+          [[ "$COLLECT" == success && "$BUDGET_BEGIN" == success && "$BUDGET_FINISH" == success ]] || status=failure
           echo "status=$status" >> "$GITHUB_OUTPUT"
           [[ "$status" == success ]] || exit 1
-  publish-packages:
-    if: always() && needs.evidence.outputs.status == 'success' && needs.plan.outputs.has-packages == 'true'
+  protected-approval:
+    if: always() && needs.plan.outputs.should-publish == 'true' && needs.evidence.outputs.status == 'success'
     needs: [plan, evidence]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions: {contents: read, actions: read}
+    outputs:
+      deadline: "${{ steps.resume.outputs.deadline }}"
+      protected-wait-or-queue: "${{ steps.resume.outputs.protected-wait-or-queue }}"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-evidence", path: budget}
+      - id: resume
+        run: |
+          set -euo pipefail
+          result=$(python3 .hiroba/workflows/scripts/release-budget.py resume --state budget/state.json \
+            --protected-wait-start "$(jq -r .endedAt budget/evidence.json)" \
+            --waiting-job protected-approval --unfinished-job protected-approval --protected-job protected-approval)
+          {
+            echo "deadline=$(jq -r .deadlineEpoch <<< "$result")"
+            echo "protected-wait-or-queue=$(jq -r .protectedWaitOrQueueSeconds <<< "$result")"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-approval-state"
+          path: budget/state.json
+          if-no-files-found: error
+          retention-days: 30
+  publish-start:
+    if: always() && needs.protected-approval.result == 'success'
+    needs: [plan, evidence, protected-approval]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-approval-state", path: budget}
+      - run: |
+          reservation=$(jq -r .reservationSchedule.publish budget/state.json)
+          python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --source-sha "${{ needs.plan.outputs.source-sha }}" --workflow-sha "${{ job.workflow_sha }}" \
+            --stage publish --reservation-seconds "$reservation"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-publish-state"
+          path: budget/state.json
+          if-no-files-found: error
+          retention-days: 30
+  publish-packages:
+    if: always() && needs.evidence.outputs.status == 'success' && needs.publish-start.result == 'success' && needs.plan.outputs.has-packages == 'true'
+    needs: [plan, evidence, protected-approval, publish-start]
     strategy: {fail-fast: false, matrix: {component: "${{ fromJSON(needs.plan.outputs.package-components) }}"}}
     uses: $/.github/workflows/release-oci.yml
     with:
@@ -244,12 +440,14 @@ jobs:
       source-sha: ${{ needs.plan.outputs.source-sha }}
       registry-prefix: ${{ inputs.registry-prefix }}
       environment: ${{ inputs.environment }}
+      approval-required: false
+      budget-deadline: ${{ needs.protected-approval.outputs.deadline }}
       required-lanes: ${{ needs.plan.outputs.required-lanes }}
       edge: ${{ inputs.edge }}
       rehearsal: ${{ inputs.rehearsal }}
   publish-templates:
-    if: always() && needs.evidence.outputs.status == 'success' && needs.plan.outputs.has-templates == 'true'
-    needs: [plan, evidence]
+    if: always() && needs.evidence.outputs.status == 'success' && needs.publish-start.result == 'success' && needs.plan.outputs.has-templates == 'true'
+    needs: [plan, evidence, protected-approval, publish-start]
     strategy: {fail-fast: false, matrix: {component: "${{ fromJSON(needs.plan.outputs.template-components) }}"}}
     uses: $/.github/workflows/release-oci.yml
     with:
@@ -260,12 +458,14 @@ jobs:
       source-sha: ${{ needs.plan.outputs.source-sha }}
       registry-prefix: ${{ inputs.registry-prefix }}
       environment: ${{ inputs.environment }}
+      approval-required: false
+      budget-deadline: ${{ needs.protected-approval.outputs.deadline }}
       required-lanes: ${{ needs.plan.outputs.required-lanes }}
       edge: ${{ inputs.edge }}
       rehearsal: ${{ inputs.rehearsal }}
   publish-charts:
-    if: always() && needs.evidence.outputs.status == 'success' && needs.plan.outputs.has-chart == 'true'
-    needs: [plan, evidence]
+    if: always() && needs.evidence.outputs.status == 'success' && needs.publish-start.result == 'success' && needs.plan.outputs.has-chart == 'true'
+    needs: [plan, evidence, protected-approval, publish-start]
     strategy: {fail-fast: false, matrix: {component: "${{ fromJSON(needs.plan.outputs.chart-components) }}"}}
     uses: $/.github/workflows/release-chart.yml
     with:
@@ -277,17 +477,21 @@ jobs:
       rehearsal: ${{ inputs.rehearsal }}
       registry-prefix: ${{ inputs.registry-prefix }}
       environment: ${{ inputs.environment }}
+      approval-required: false
+      budget-deadline: ${{ needs.protected-approval.outputs.deadline }}
       required-lanes: ${{ needs.plan.outputs.required-lanes }}
       edge: ${{ inputs.edge }}
   publish-extension:
-    if: always() && needs.evidence.outputs.status == 'success' && (needs.plan.outputs.has-extension == 'true' || needs.plan.outputs.has-ui == 'true')
-    needs: [plan, evidence]
+    if: always() && needs.evidence.outputs.status == 'success' && needs.publish-start.result == 'success' && (needs.plan.outputs.has-extension == 'true' || needs.plan.outputs.has-ui == 'true')
+    needs: [plan, evidence, protected-approval, publish-start]
     uses: $/.github/workflows/release-extension.yml
     with:
       root: ${{ inputs.root }}
       source-sha: ${{ needs.plan.outputs.source-sha }}
       registry-prefix: ${{ inputs.registry-prefix }}
       environment: ${{ inputs.environment }}
+      approval-required: false
+      budget-deadline: ${{ needs.protected-approval.outputs.deadline }}
       required-lanes: ${{ needs.plan.outputs.required-lanes }}
       rehearsal: ${{ inputs.rehearsal }}
       edge: ${{ inputs.edge }}
@@ -298,21 +502,93 @@ jobs:
       backend-enabled: ${{ needs.plan.outputs.has-extension == 'true' }}
       ui-enabled: ${{ needs.plan.outputs.has-ui == 'true' }}
   publish-smoke:
-    if: always() && needs.evidence.outputs.status == 'success' && needs.plan.outputs.has-smoke == 'true'
-    needs: [plan, evidence]
+    if: always() && needs.evidence.outputs.status == 'success' && needs.publish-start.result == 'success' && needs.plan.outputs.has-smoke == 'true'
+    needs: [plan, evidence, protected-approval, publish-start]
     uses: $/.github/workflows/release-smoke-suite.yml
     with:
       root: ${{ inputs.root }}
       source-sha: ${{ needs.plan.outputs.source-sha }}
       registry-prefix: ${{ inputs.registry-prefix }}
       environment: ${{ inputs.environment }}
+      approval-required: false
+      budget-deadline: ${{ needs.protected-approval.outputs.deadline }}
       required-lanes: ${{ needs.plan.outputs.required-lanes }}
       rehearsal: ${{ inputs.rehearsal }}
       edge: ${{ inputs.edge }}
       target-version: ${{ needs.plan.outputs.smoke-version }}
+  publish-result:
+    if: always() && needs.plan.outputs.should-publish == 'true'
+    needs: [plan, evidence, protected-approval, publish-start, publish-packages, publish-templates, publish-charts, publish-extension, publish-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {contents: read}
+    outputs: {status: "${{ steps.result.outputs.status }}"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-publish-state", path: budget}
+      - id: result
+        env:
+          START: "${{ needs.publish-start.result }}"
+          PACKAGES: "${{ needs.publish-packages.result }}"
+          TEMPLATES: "${{ needs.publish-templates.result }}"
+          CHARTS: "${{ needs.publish-charts.result }}"
+          EXTENSION: "${{ needs.publish-extension.result }}"
+          SMOKE: "${{ needs.publish-smoke.result }}"
+          HAS_PACKAGES: "${{ needs.plan.outputs.has-packages }}"
+          HAS_TEMPLATES: "${{ needs.plan.outputs.has-templates }}"
+          HAS_CHART: "${{ needs.plan.outputs.has-chart }}"
+          HAS_EXTENSION: "${{ needs.plan.outputs.has-extension }}"
+          HAS_UI: "${{ needs.plan.outputs.has-ui }}"
+          HAS_SMOKE: "${{ needs.plan.outputs.has-smoke }}"
+        run: |
+          status=failed
+          release_status=failure
+          passed=true
+          [[ "$START" == success ]] || passed=false
+          for result in "$PACKAGES" "$TEMPLATES" "$CHARTS" "$EXTENSION" "$SMOKE"; do [[ "$result" != failure && "$result" != cancelled ]] || passed=false; done
+          [[ "$HAS_PACKAGES" != true || "$PACKAGES" == success ]] || passed=false
+          [[ "$HAS_TEMPLATES" != true || "$TEMPLATES" == success ]] || passed=false
+          [[ "$HAS_CHART" != true || "$CHARTS" == success ]] || passed=false
+          [[ "$HAS_EXTENSION" != true && "$HAS_UI" != true || "$EXTENSION" == success ]] || passed=false
+          [[ "$HAS_SMOKE" != true || "$SMOKE" == success ]] || passed=false
+          if [[ "$passed" == true ]]; then status=passed; release_status=success; fi
+          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage publish --status "$status" --output budget/publish.json
+          echo "status=$release_status" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-publish"
+          path: budget
+          if-no-files-found: error
+          retention-days: 30
+  indexes-start:
+    if: always() && inputs.repair_tag == '' && needs.publish-result.outputs.status == 'success'
+    needs: [plan, evidence, publish-result]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-publish", path: budget}
+      - run: |
+          reservation=$(jq -r .reservationSchedule.indexes budget/state.json)
+          python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --source-sha "${{ needs.plan.outputs.source-sha }}" --workflow-sha "${{ job.workflow_sha }}" \
+            --stage indexes --reservation-seconds "$reservation"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-indexes-state"
+          path: budget/state.json
+          if-no-files-found: error
+          retention-days: 30
   indexes:
     if: >-
-      always() && needs.evidence.outputs.status == 'success' && inputs.repair_tag == '' &&
+      always() && needs.evidence.outputs.status == 'success' && needs.indexes-start.result == 'success' && inputs.repair_tag == '' &&
       (needs.plan.outputs.has-packages != 'true' || needs.publish-packages.result == 'success') &&
       (needs.plan.outputs.has-templates != 'true' || needs.publish-templates.result == 'success') &&
       (needs.plan.outputs.has-chart != 'true' || needs.publish-charts.result == 'success') &&
@@ -323,7 +599,7 @@ jobs:
       needs.publish-charts.result != 'failure' && needs.publish-charts.result != 'cancelled' &&
       needs.publish-extension.result != 'failure' && needs.publish-extension.result != 'cancelled' &&
       needs.publish-smoke.result != 'failure' && needs.publish-smoke.result != 'cancelled'
-    needs: [plan, evidence, publish-packages, publish-templates, publish-charts, publish-extension, publish-smoke]
+    needs: [plan, evidence, protected-approval, publish-packages, publish-templates, publish-charts, publish-extension, publish-smoke, indexes-start]
     uses: $/.github/workflows/release-oci.yml
     with:
       root: ${{ inputs.root }}
@@ -331,15 +607,43 @@ jobs:
       source-sha: ${{ needs.plan.outputs.source-sha }}
       registry-prefix: ${{ inputs.registry-prefix }}
       environment: ${{ inputs.environment }}
+      approval-required: false
+      budget-deadline: ${{ needs.protected-approval.outputs.deadline }}
       required-lanes: ${{ needs.plan.outputs.required-lanes }}
       edge: ${{ inputs.edge }}
       rehearsal: ${{ inputs.rehearsal }}
+  indexes-result:
+    if: always() && inputs.repair_tag == '' && needs.plan.outputs.should-publish == 'true'
+    needs: [plan, indexes-start, indexes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {contents: read}
+    outputs: {status: "${{ steps.result.outputs.status }}"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-indexes-state", path: budget}
+      - id: result
+        env: {START: "${{ needs.indexes-start.result }}", INDEXES: "${{ needs.indexes.outputs.status }}"}
+        run: |
+          status=failed
+          release_status=failure
+          if [[ "$START" == success && "$INDEXES" == success ]]; then status=passed; release_status=success; fi
+          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage indexes --status "$status" --output budget/indexes.json
+          echo "status=$release_status" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-indexes"
+          path: budget
+          if-no-files-found: error
+          retention-days: 30
   channels:
-    if: always() && inputs.repair_tag == '' && needs.indexes.outputs.status == 'success'
-    needs: [plan, evidence, publish-packages, publish-templates, publish-charts, publish-extension, publish-smoke, indexes]
+    if: always() && inputs.repair_tag == '' && needs.indexes.outputs.status == 'success' && needs.indexes-result.outputs.status == 'success'
+    needs: [plan, evidence, protected-approval, publish-packages, publish-templates, publish-charts, publish-extension, publish-smoke, indexes, indexes-result]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: ${{ inputs.environment }}
     permissions: {contents: read, packages: write, actions: read}
     outputs: {status: "${{ steps.result.outputs.status }}"}
     steps:
@@ -355,6 +659,15 @@ jobs:
       - run: pip install --requirement .hiroba/workflows/requirements-dev.txt
       - run: .hiroba/workflows/scripts/install-ci-tools.sh crane
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-indexes", path: budget}
+      - id: budget-begin
+        run: |
+          reservation=$(jq -r .reservationSchedule.channels budget/state.json)
+          python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --source-sha "${{ needs.plan.outputs.source-sha }}" --workflow-sha "${{ job.workflow_sha }}" \
+            --stage channels --reservation-seconds "$reservation"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: {pattern: artifact-*, path: evidence, merge-multiple: true}
       - id: move
         env:
@@ -364,25 +677,52 @@ jobs:
         run: |
           set -euo pipefail
           jq -n --arg app "$APP" --argjson components "$COMPONENTS" '{app:$app,publishComponents:$components}' > plan.json
-          python3 .hiroba/workflows/scripts/move-release-channels.py --plan plan.json --evidence evidence \
+          operation_reservation=$(( $(jq -r .reservationSchedule.channels budget/state.json) / 2 ))
+          guard=(python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.protected-approval.outputs.deadline }}" --reservation-seconds "$operation_reservation" --)
+          "${guard[@]}" python3 .hiroba/workflows/scripts/move-release-channels.py --plan plan.json --evidence evidence \
             --source-sha "${{ needs.plan.outputs.source-sha }}" --registry-prefix "${{ inputs.registry-prefix }}" --mode "$MODE" \
-            --report evidence/channel-reconciliation.json
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" --report evidence/channel-reconciliation.json
+          if [[ "$MODE" == rehearsal ]]; then
+            "${guard[@]}" python3 .hiroba/workflows/scripts/move-release-channels.py --plan plan.json --evidence evidence \
+              --source-sha "${{ needs.plan.outputs.source-sha }}" --registry-prefix "${{ inputs.registry-prefix }}" --mode "$MODE" \
+              --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" --report evidence/channel-noop.json
+            jq -e '.noOp == true and .channel == "ci-${{ github.run_id }}-${{ github.run_attempt }}"' evidence/channel-noop.json >/dev/null
+          fi
+      - id: budget-finish
+        if: always()
+        env: {MOVE: "${{ steps.move.outcome }}"}
+        run: |
+          status=failed
+          [[ "$MOVE" != success ]] || status=passed
+          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage channels --status "$status" --output budget/channels.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
-        with: {name: channel-reconciliation, path: evidence/channel-reconciliation.json, if-no-files-found: ignore, retention-days: 30}
+        with:
+          name: "channel-reconciliation-${{ github.run_id }}-${{ github.run_attempt }}"
+          path: |
+            evidence/channel-reconciliation.json
+            evidence/channel-noop.json
+          if-no-files-found: ignore
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-channels"
+          path: budget
+          if-no-files-found: error
+          retention-days: 30
       - id: result
         if: always()
         run: |
           status=success
-          [[ "${{ steps.move.outcome }}" == success ]] || status=failure
+          [[ "${{ steps.move.outcome }}" == success && "${{ steps.budget-begin.outcome }}" == success && "${{ steps.budget-finish.outcome }}" == success ]] || status=failure
           echo "status=$status" >> "$GITHUB_OUTPUT"
           [[ "$status" == success ]] || exit 1
   finalize:
     if: inputs.edge == false && inputs.rehearsal == false && inputs.repair_tag == '' && needs.channels.outputs.status == 'success' && needs.plan.outputs.count != '0'
-    needs: [plan, indexes, channels]
+    needs: [plan, indexes, channels, protected-approval]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: release
     permissions: {contents: write, id-token: write, actions: read}
     steps:
       - id: app
@@ -395,46 +735,139 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with: {python-version: "3.11"}
       - run: pip install --requirement .hiroba/workflows/requirements-dev.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-channels", path: budget}
+      - id: budget-begin
+        run: |
+          reservation=$(jq -r .reservationSchedule.finalize budget/state.json)
+          python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --source-sha "${{ needs.plan.outputs.source-sha }}" --workflow-sha "${{ job.workflow_sha }}" \
+            --stage finalize --reservation-seconds "$reservation"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with: {go-version: "1.26.3", cache: false}
-      - run: go install github.com/sigstore/gitsign@v0.18.0
+      - run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.protected-approval.outputs.deadline }}" --reservation-seconds 60 -- go install github.com/sigstore/gitsign@v0.18.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: {pattern: artifact-*, path: evidence, merge-multiple: true}
+      - name: Verify exact finalizer OIDC before tag mutation
+        env:
+          SOURCE_REPOSITORY: "${{ github.repository }}"
+          WORKFLOW_SHA: "${{ job.workflow_sha }}"
+          WORKFLOW_PATH: "${{ job.workflow_file_path }}"
+          EXPECTED_PUBLISHER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release\\.yml@${{ job.workflow_sha }}$"
+        run: |
+          python3 .hiroba/workflows/scripts/check-publisher-identity.py \
+            --producer-repository 7K-Hiroba/workflows --source-repository "$SOURCE_REPOSITORY" \
+            --workflow-sha "$WORKFLOW_SHA" --workflow-path "$WORKFLOW_PATH" --expected-publisher "$EXPECTED_PUBLISHER"
       - name: Finalize protected signed tags and Releases
+        id: finalize
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           COMPONENTS: "${{ needs.plan.outputs.components }}"
           EXPECTED_TAG_SIGNER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release\\.yml@${{ job.workflow_sha }}$"
         run: |
           jq -n --arg app "${{ needs.plan.outputs.app }}" --arg registry "${{ inputs.registry-prefix }}" --argjson components "$COMPONENTS" '{app:$app,registryPrefix:$registry,components:$components}' > plan.json
-          .hiroba/workflows/scripts/finalize-release.sh --root consumer --plan plan.json --source-sha "${{ needs.plan.outputs.source-sha }}" --evidence evidence
+          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.protected-approval.outputs.deadline }}" --reservation-seconds 60 -- \
+            .hiroba/workflows/scripts/finalize-release.sh --root consumer --plan plan.json --source-sha "${{ needs.plan.outputs.source-sha }}" --evidence evidence
+      - id: budget-finish
+        if: always()
+        run: |
+          status=failed
+          [[ "${{ steps.finalize.outcome }}" != success ]] || status=passed
+          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage finalize --status "$status" --output budget/finalize.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-finalize"
+          path: budget
+          if-no-files-found: error
+          retention-days: 30
   edge-release:
     if: inputs.edge && inputs.rehearsal == false && needs.channels.outputs.status == 'success'
-    needs: [plan, indexes, channels]
+    needs: [plan, indexes, channels, protected-approval]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions: {contents: write}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: {path: consumer, ref: "${{ needs.plan.outputs.source-sha }}"}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-channels", path: budget}
+      - id: budget-begin
+        run: |
+          reservation=$(jq -r .reservationSchedule.finalize budget/state.json)
+          python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --source-sha "${{ needs.plan.outputs.source-sha }}" --workflow-sha "${{ job.workflow_sha }}" \
+            --stage finalize --reservation-seconds "$reservation"
       - name: Move only the edge prerelease/tag
+        id: edge
         env: {GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}", SHA: "${{ needs.plan.outputs.source-sha }}"}
         run: |
+          set -euo pipefail
+          guard=(python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.protected-approval.outputs.deadline }}" --reservation-seconds 30 --)
           git -C consumer config user.name "github-actions[bot]"
           git -C consumer config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C consumer tag -f edge "$SHA"
-          git -C consumer push -f origin refs/tags/edge
-          if gh release view edge >/dev/null 2>&1; then
-            gh release edit edge --prerelease --title "edge (${SHA:0:7})" --notes "Signed edge artifacts from $SHA. No UI assets; deploy only exact verified digests."
+          "${guard[@]}" git -C consumer tag -f edge "$SHA"
+          "${guard[@]}" git -C consumer push -f origin refs/tags/edge
+          if "${guard[@]}" gh release view edge >/dev/null 2>&1; then
+            "${guard[@]}" gh release edit edge --prerelease --title "edge (${SHA:0:7})" --notes "Signed edge artifacts from $SHA. No UI assets; deploy only exact verified digests."
           else
-            gh release create edge --prerelease --target "$SHA" --title "edge (${SHA:0:7})" --notes "Signed edge artifacts from $SHA. No UI assets; deploy only exact verified digests."
+            "${guard[@]}" gh release create edge --prerelease --target "$SHA" --title "edge (${SHA:0:7})" --notes "Signed edge artifacts from $SHA. No UI assets; deploy only exact verified digests."
           fi
+      - id: budget-finish
+        if: always()
+        run: |
+          status=failed
+          [[ "${{ steps.edge.outcome }}" != success ]] || status=passed
+          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage finalize --status "$status" --output budget/finalize.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-finalize"
+          path: budget
+          if-no-files-found: error
+          retention-days: 30
   result:
     if: always()
-    needs: [plan, evidence, publish-packages, publish-templates, publish-charts, publish-extension, publish-smoke, indexes, channels, finalize, edge-release]
+    needs: [budget, watchdog, plan, evidence, protected-approval, publish-start, publish-packages, publish-templates, publish-charts, publish-extension, publish-smoke, publish-result, indexes-start, indexes, indexes-result, channels, finalize, edge-release]
     runs-on: ubuntu-latest
-    outputs: {status: "${{ steps.result.outputs.status }}"}
+    timeout-minutes: 2
+    permissions: {contents: read}
+    outputs:
+      status: "${{ steps.result.outputs.status }}"
+      budget-artifact: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-terminal"
+      channel-reconciliation-artifact: "channel-reconciliation-${{ github.run_id }}-${{ github.run_attempt }}"
     steps:
-      - id: result
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-terminal", path: terminal}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {pattern: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-*", path: ledger, merge-multiple: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.plan.outputs.should-publish == 'false'
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-plan", path: current}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.plan.outputs.should-publish == 'true' && inputs.repair_tag != ''
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-publish", path: current}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.plan.outputs.should-publish == 'true' && inputs.repair_tag == '' && (inputs.rehearsal || (inputs.edge == false && needs.plan.outputs.count == '0'))
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-channels", path: current}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.plan.outputs.should-publish == 'true' && inputs.repair_tag == '' && inputs.rehearsal == false && (inputs.edge || needs.plan.outputs.count != '0')
+        with: {name: "release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-finalize", path: current}
+      - id: budget-begin
+        if: always()
+        run: |
+          python3 .hiroba/workflows/scripts/release-budget.py begin --state current/state.json \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --source-sha "${{ needs.plan.outputs.source-sha }}" --workflow-sha "${{ job.workflow_sha }}" \
+            --stage result --reservation-seconds 60
+      - id: budget-finish
+        if: always()
         env:
           SHOULD_PUBLISH: "${{ needs.plan.outputs.should-publish }}"
           EVIDENCE: "${{ needs.evidence.outputs.status }}"
@@ -449,26 +882,56 @@ jobs:
           CHARTS: "${{ needs.publish-charts.result }}"
           EXTENSION: "${{ needs.publish-extension.result }}"
           SMOKE: "${{ needs.publish-smoke.result }}"
+          PUBLISH: "${{ needs.publish-result.outputs.status }}"
           INDEXES: "${{ needs.indexes.outputs.status }}"
           CHANNELS: "${{ needs.channels.outputs.status }}"
           FINALIZE: "${{ needs.finalize.result }}"
           EDGE: "${{ needs.edge-release.result }}"
+          WATCHDOG: "${{ needs.watchdog.result }}"
           IS_EDGE: "${{ inputs.edge }}"
           REPAIR: "${{ inputs.repair_tag }}"
+          REHEARSAL: "${{ inputs.rehearsal }}"
+          COUNT: "${{ needs.plan.outputs.count }}"
         run: |
           status=success
-          if [[ "$SHOULD_PUBLISH" == false ]]; then echo "status=$status" >> "$GITHUB_OUTPUT"; exit 0; fi
-          [[ "$EVIDENCE" == success ]] || status=failure
-          for result in "$PACKAGES" "$TEMPLATES" "$CHARTS" "$EXTENSION" "$SMOKE"; do [[ "$result" != failure && "$result" != cancelled ]] || status=failure; done
-          [[ "$HAS_PACKAGES" != true || "$PACKAGES" == success ]] || status=failure
-          [[ "$HAS_TEMPLATES" != true || "$TEMPLATES" == success ]] || status=failure
-          [[ "$HAS_CHART" != true || "$CHARTS" == success ]] || status=failure
-          [[ "$HAS_EXTENSION" != true && "$HAS_UI" != true || "$EXTENSION" == success ]] || status=failure
-          [[ "$HAS_SMOKE" != true || "$SMOKE" == success ]] || status=failure
-          if [[ -z "$REPAIR" ]]; then
-            [[ "$INDEXES" == success && "$CHANNELS" == success ]] || status=failure
+          expected=(plan)
+          [[ "$WATCHDOG" == success ]] || status=failure
+          if [[ "$SHOULD_PUBLISH" == true ]]; then
+            expected+=(evidence publish)
+            [[ "$EVIDENCE" == success && "$PUBLISH" == success ]] || status=failure
+            for result in "$PACKAGES" "$TEMPLATES" "$CHARTS" "$EXTENSION" "$SMOKE"; do [[ "$result" != failure && "$result" != cancelled ]] || status=failure; done
+            [[ "$HAS_PACKAGES" != true || "$PACKAGES" == success ]] || status=failure
+            [[ "$HAS_TEMPLATES" != true || "$TEMPLATES" == success ]] || status=failure
+            [[ "$HAS_CHART" != true || "$CHARTS" == success ]] || status=failure
+            [[ "$HAS_EXTENSION" != true && "$HAS_UI" != true || "$EXTENSION" == success ]] || status=failure
+            [[ "$HAS_SMOKE" != true || "$SMOKE" == success ]] || status=failure
+            if [[ -z "$REPAIR" ]]; then
+              expected+=(indexes channels)
+              [[ "$INDEXES" == success && "$CHANNELS" == success ]] || status=failure
+              if [[ "$REHEARSAL" == false && ( "$IS_EDGE" == true || "$COUNT" != 0 ) ]]; then
+                expected+=(finalize)
+                if [[ "$IS_EDGE" == true ]]; then [[ "$EDGE" == success ]] || status=failure; else [[ "$FINALIZE" == success ]] || status=failure; fi
+              fi
+            fi
           fi
-          if [[ "$IS_EDGE" == true && "${{ inputs.rehearsal }}" == false ]]; then [[ "$EDGE" == success ]] || status=failure; fi
-          if [[ "$IS_EDGE" == false && -z "$REPAIR" && "${{ inputs.rehearsal }}" == false && "${{ needs.plan.outputs.count }}" != 0 ]]; then [[ "$FINALIZE" == success ]] || status=failure; fi
+          expected+=(result)
+          printf '%s\n' "${expected[@]}" > budget-expected-stages
+          printf '%s\n' "$status" > budget-release-status
+          budget_status=failed
+          [[ "$status" != success ]] || budget_status=passed
+          python3 .hiroba/workflows/scripts/release-budget.py finish --state current/state.json --stage result --status "$budget_status" --output current/result.json
+          cp current/result.json ledger/result.json
+      - id: validate
+        if: always()
+        run: |
+          args=()
+          while read -r stage; do args+=(--expected-stage "$stage"); done < budget-expected-stages
+          python3 .hiroba/workflows/scripts/release-budget.py validate --ledger-dir ledger --terminal terminal/terminal.json "${args[@]}"
+      - id: result
+        if: always()
+        env: {VALIDATE: "${{ steps.validate.outcome }}", BUDGET_BEGIN: "${{ steps.budget-begin.outcome }}", BUDGET_FINISH: "${{ steps.budget-finish.outcome }}"}
+        run: |
+          status=$(cat budget-release-status)
+          [[ "$VALIDATE" == success && "$BUDGET_BEGIN" == success && "$BUDGET_FINISH" == success ]] || status=failure
           echo "status=$status" >> "$GITHUB_OUTPUT"
           [[ "$status" == success ]] || exit 1

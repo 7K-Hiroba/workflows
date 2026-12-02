@@ -261,8 +261,8 @@ class ChartPackageTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assert_independent_packages(source, f"fixture-{index}")
 
-    def make_monitoring_shape(self, root: Path) -> Path:
-        chart = root / "monitoring"
+    def make_contract_app_shape(self, root: Path) -> Path:
+        chart = root / "contract-app"
         dependencies = []
         lock_dependencies = []
         for index, name in enumerate(("mimir", "grafana", "loki", "alloy", "kube-state-metrics", "node-exporter")):
@@ -288,7 +288,7 @@ class ChartPackageTests(unittest.TestCase):
         for package in sorted((root / "child-packages").glob("*.tgz")):
             shutil.copyfile(package, chart / "charts" / package.name)
         (chart / "Chart.yaml").write_text(yaml.safe_dump({
-            "apiVersion": "v2", "name": "monitoring", "version": "0.1.0", "dependencies": dependencies,
+            "apiVersion": "v2", "name": "contract-app", "version": "0.1.0", "dependencies": dependencies,
         }, sort_keys=False))
         (chart / "Chart.lock").write_text(yaml.safe_dump({
             "dependencies": lock_dependencies, "digest": "sha256:locked",
@@ -328,12 +328,12 @@ class ChartPackageTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((chart / "canonical.tgz").exists())
 
-    def test_cli_packages_monitoring_shape_with_identical_sha256(self) -> None:
-        source = self.make_monitoring_shape(self.root / "monitoring-source")
-        packaged = self.assert_independent_packages(source, "monitoring-shaped")
-        self.assertGreater(len(self.payload(self.root / "monitoring-shaped/first/canonical.tgz")), 20)
+    def test_cli_packages_contract_app_shape_with_identical_sha256(self) -> None:
+        source = self.make_contract_app_shape(self.root / "contract-app-source")
+        packaged = self.assert_independent_packages(source, "contract-app-shaped")
+        self.assertGreater(len(self.payload(self.root / "contract-app-shaped/first/canonical.tgz")), 20)
         self.assertEqual(hashlib.sha256(packaged).hexdigest(), hashlib.sha256(
-            (self.root / "monitoring-shaped/second/canonical.tgz").read_bytes()
+            (self.root / "contract-app-shaped/second/canonical.tgz").read_bytes()
         ).hexdigest())
 
 

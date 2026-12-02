@@ -24,9 +24,10 @@ The CLI scaffold renderer resolves the approved tagged commit; users never selec
 - Canonical observability generation, fail-on-diff, gcx dashboard lint, Alloy fmt/validate, and reviewed fixture-derived promtool tests.
 - Stable/previous backend compat and real stable-host browser slot tests; nightly immutable-resolved edge runs.
 - One signed target-scoped Argo suite for ephemeral CI and later policy-gated environment verification. Only kind-based `ci` executes here.
-- Digest-based cosign signatures, registry SLSA v1 provenance, release-linked signed test evidence, signed indexes, and protected finalization.
+- Digest-based cosign signatures with pre-mutation exact-SHA OIDC preflight, registry SLSA v1 provenance, release-linked signed test evidence, signed indexes, and protected finalization.
+- One 30-minute active-execution ceiling per release run, with stage checkpoints, remaining-deadline process guards, read-only watchdog evidence, and no automatic retries. Only the declared protected approval wait is excluded.
 
-See `docs/architecture.md`, `docs/consumer-guide.md`, `docs/chart-testing.md`, `docs/stack-testing.md`, and `docs/trusted-publishing.md`. The `scaffold/` tree is CI-only and is never a trusted source or production application.
+See `docs/architecture.md`, `docs/consumer-guide.md`, `docs/chart-testing.md`, `docs/stack-testing.md`, `docs/external-consumer-contract.md`, and `docs/trusted-publishing.md`. The `scaffold/` tree is CI-only and is never a trusted source or production application.
 
 ## Release status
 

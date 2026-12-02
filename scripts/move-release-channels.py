@@ -18,11 +18,23 @@ from lib.release_contract import contract, validate_artifact  # noqa: E402
 DIGEST_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
 
 
-def write_report(path: Path, status: str, moves: list[dict[str, Any]], required: list[dict[str, str]], error: str = "") -> None:
+def write_report(
+    path: Path,
+    status: str,
+    moves: list[dict[str, Any]],
+    required: list[dict[str, str]],
+    error: str = "",
+    *,
+    channel: str = "",
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     document = {
         "schema": "inari.channel-reconciliation.v1",
         "status": status,
+        "channel": channel,
+        "noOp": bool(moves) and all(
+            move.get("previousDigest") == move.get("targetDigest") == move.get("currentDigest") for move in moves
+        ),
         "moves": moves,
         "reconciliationRequired": required,
     }
@@ -74,26 +86,37 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--registry-prefix", required=True)
     parser.add_argument("--mode", choices=["normal", "edge", "rehearsal"], required=True)
+    parser.add_argument("--run-id", default="")
+    parser.add_argument("--run-attempt", default="")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     moves: list[dict[str, Any]] = []
     mutation_started = False
+    rehearsal_channel = ""
     try:
         source_sha = args.source_sha.lower()
         if not SHA_RE.fullmatch(source_sha):
             raise ValueError("source SHA must be full 40 characters")
+        if args.mode == "rehearsal":
+            if not re.fullmatch(r"[1-9][0-9]*", args.run_id):
+                raise ValueError("rehearsal run ID must be a positive decimal integer")
+            if args.run_attempt != "1":
+                raise ValueError("rehearsal qualification requires run attempt 1")
+            rehearsal_channel = f"ci-{args.run_id}-{args.run_attempt}"
+            if rehearsal_channel in {"latest", "stable", "edge"}:
+                raise ValueError("stable channel aliases are forbidden in rehearsal")
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
         app = plan["app"]
         expected: list[tuple[dict, str]] = []
         for component in plan["publishComponents"]:
             if args.mode == "rehearsal":
-                channel = ""
+                channel = rehearsal_channel
             elif args.mode == "edge":
                 channel = "edge"
             else:
                 channel = component.get("channel", "") if component["kind"] in {"package", "template"} else ""
             expected.append((component, channel))
-        index_channel = "" if args.mode == "rehearsal" else ("edge" if args.mode == "edge" else "latest")
+        index_channel = rehearsal_channel if args.mode == "rehearsal" else ("edge" if args.mode == "edge" else "latest")
         expected.extend([
             ({"kind": "index", "name": "catalog"}, index_channel),
             ({"kind": "index", "name": "template"}, index_channel),
@@ -104,7 +127,11 @@ def main() -> int:
             key = expected_contract["key"]
             data = json.loads((args.evidence / f"artifact-{key}.json").read_text(encoding="utf-8"))
             validate_artifact(data, component, app, args.registry_prefix, source_sha, args.mode)
-            if data.get("channel", "") != channel:
+            artifact_channel = data.get("channel", "")
+            if args.mode == "rehearsal":
+                if artifact_channel:
+                    raise ValueError(f"{key}: rehearsal artifact must not carry a stable or preassigned channel")
+            elif artifact_channel != channel:
                 raise ValueError(f"{key}: channel does not match the coordinated release mode")
             if not channel:
                 continue
@@ -123,20 +150,23 @@ def main() -> int:
         # errors are not treated as an absent channel.
         for move in moves:
             move["previousDigest"] = channel_digest(move["repository"], move["channel"], allow_absent=True)
-        mutation_started = True
         for move in moves:
+            if move["previousDigest"] == move["targetDigest"]:
+                move["currentDigest"] = move["previousDigest"]
+                continue
+            mutation_started = True
             subprocess.run(["oras", "tag", f"{move['repository']}@{move['targetDigest']}", move["channel"]], check=True, capture_output=True)
             move["currentDigest"] = channel_digest(move["repository"], move["channel"], allow_absent=False)
             if move["currentDigest"] != move["targetDigest"]:
                 raise ValueError(f"channel digest mismatch for {move['repository']}:{move['channel']}")
-        write_report(args.report, "completed", moves, [])
+        write_report(args.report, "completed", moves, [], channel=rehearsal_channel)
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:
         if not mutation_started:
-            write_report(args.report, "blocked", [], [], str(exc))
+            write_report(args.report, "blocked", [], [], str(exc), channel=rehearsal_channel)
         else:
             required = reconcile(moves)
             status = "reconciliation-required" if required else "rolled-back"
-            write_report(args.report, status, moves, required, str(exc))
+            write_report(args.report, status, moves, required, str(exc), channel=rehearsal_channel)
         print(f"::error::{exc}; channel recovery evidence: {args.report}", file=sys.stderr)
         return 1
     print(f"coordinated {len(moves)} channel tag(s); recovery evidence: {args.report}")

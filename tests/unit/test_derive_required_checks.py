@@ -108,7 +108,7 @@ def make_full(root: Path, *, stack: bool = False) -> None:
         add_caller(root, "stack-test.yml.template")
 
 
-def add_monitoring_callers(root: Path, workflow_sha: str = SHA) -> None:
+def add_contract_app_callers(root: Path, workflow_sha: str = SHA) -> None:
     for template in (
         "validate.yml.template",
         "test-packages.yml.template",
@@ -138,7 +138,7 @@ jobs:
     )
 
 
-def make_monitoring(root: Path) -> None:
+def make_contract_app(root: Path) -> None:
     make_valid_repo(root)
     config_path = root / ".hiroba.yaml"
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
@@ -149,7 +149,7 @@ def make_monitoring(root: Path) -> None:
     config["stackTest"] = {"path": "tests/stack"}
     config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     add_stack_suite(root)
-    add_monitoring_callers(root)
+    add_contract_app_callers(root)
 
 
 def make_package_only(root: Path) -> None:
@@ -275,8 +275,8 @@ class DeriveRequiredChecksTests(unittest.TestCase):
                 factory(self.root)
                 self.assert_derived(expected)
 
-    def test_monitoring_reconciles_real_aggregates_plan_observability_and_components(self) -> None:
-        make_monitoring(self.root)
+    def test_contract_app_reconciles_real_aggregates_plan_observability_and_components(self) -> None:
+        make_contract_app(self.root)
         receipt = self.assert_derived(MONITORING)
         self.assertNotIn("go / result", receipt["requiredContexts"])
         self.assertNotIn("ui / result", receipt["requiredContexts"])
@@ -293,8 +293,8 @@ class DeriveRequiredChecksTests(unittest.TestCase):
         self.assertIn(("test-observability.yml", "test"), sources)
         self.assertIn(("test-stack.yml", "integration"), sources)
 
-    def test_monitoring_missing_ruleset_and_provisional_lane_mismatches_fail(self) -> None:
-        make_monitoring(self.root)
+    def test_contract_app_missing_ruleset_and_provisional_lane_mismatches_fail(self) -> None:
+        make_contract_app(self.root)
         receipt = self.assert_derived(MONITORING)
         required = set(receipt["requiredContexts"])
         module = load_reconcile()
@@ -385,7 +385,7 @@ class DeriveRequiredChecksTests(unittest.TestCase):
         self.assert_rejected("undeclared|chart")
         self.temporary.cleanup()
         self.setUp()
-        make_monitoring(self.root)
+        make_contract_app(self.root)
         path = self.root / ".github/workflows/integration.yml"
         text = path.read_text(encoding="utf-8").replace(
             "python -m unittest discover -s tests/unit -p 'test_*.py'", "echo no-op",
@@ -399,7 +399,7 @@ class DeriveRequiredChecksTests(unittest.TestCase):
         self.assert_rejected("duplicate|ambiguous|exactly one")
         self.temporary.cleanup()
         self.setUp()
-        make_monitoring(self.root)
+        make_contract_app(self.root)
         original = (self.root / ".github/workflows/integration.yml").read_text(encoding="utf-8")
         direct = original.split("  integration:\n", 1)[0].split("jobs:\n", 1)[1]
         write(

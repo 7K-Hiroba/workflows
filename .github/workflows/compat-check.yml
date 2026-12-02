@@ -4,6 +4,7 @@ on:
     inputs:
       root: {type: string, default: .}
       source-sha: {type: string, default: ""}
+      budget-deadline: {type: string, default: ""}
       mode: {type: string, default: pr}
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
@@ -38,7 +39,7 @@ jobs:
   test:
     needs: [plan]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: {path: consumer, ref: "${{ inputs.source-sha }}", fetch-depth: 0}
@@ -56,17 +57,17 @@ jobs:
       - name: Run backend stable/previous or nightly matrix
         if: needs.plan.outputs.extension-path != ''
         env: {SOURCE_SHA: "${{ inputs.source-sha || github.sha }}", GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"}
-        run: .hiroba/workflows/scripts/run-compat-backend.sh --root "consumer/${{ inputs.root }}" --mode "${{ inputs.mode }}" --extension-path "${{ needs.plan.outputs.extension-path }}"
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 300 -- .hiroba/workflows/scripts/run-compat-backend.sh --root "consumer/${{ inputs.root }}" --mode "${{ inputs.mode }}" --extension-path "${{ needs.plan.outputs.extension-path }}"
       - name: Build canonical UI remote
         if: needs.plan.outputs.ui-path != ''
         working-directory: consumer/${{ inputs.root }}/${{ needs.plan.outputs.ui-path }}
         run: |
-          npm ci --include=dev --ignore-scripts
-          npm run build
+          python3 "$GITHUB_WORKSPACE/.hiroba/workflows/scripts/release-budget.py" exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 60 -- npm ci --include=dev --ignore-scripts
+          python3 "$GITHUB_WORKSPACE/.hiroba/workflows/scripts/release-budget.py" exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 120 -- npm run build
       - name: Mount every declared slot in a real stable/edge UI host
         if: needs.plan.outputs.ui-path != ''
         env: {SOURCE_SHA: "${{ inputs.source-sha || github.sha }}", GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"}
-        run: .hiroba/workflows/scripts/run-compat-browser.sh --root "consumer/${{ inputs.root }}" --mode "${{ inputs.mode }}" --ui-path "${{ needs.plan.outputs.ui-path }}"
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 300 -- .hiroba/workflows/scripts/run-compat-browser.sh --root "consumer/${{ inputs.root }}" --mode "${{ inputs.mode }}" --ui-path "${{ needs.plan.outputs.ui-path }}"
       - name: Validate source-bound fresh compatibility evidence
         if: needs.plan.outputs.extension-path != ''
         run: python3 .hiroba/workflows/scripts/check-compat-report.py --report "consumer/${{ inputs.root }}/evidence/compat-report.json" --source-sha "${{ inputs.source-sha || github.sha }}" --max-age-days 7
@@ -83,6 +84,7 @@ jobs:
     if: always()
     needs: [plan, test]
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     outputs: {status: "${{ steps.result.outputs.status }}"}
     steps:
       - id: result

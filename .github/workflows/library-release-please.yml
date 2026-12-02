@@ -7,4 +7,4 @@ jobs:
     with: {root: ., app-id: "${{ vars.HIROBA_RELEASE_APP_ID }}", library-mode: true}
     secrets:
       release-private-key: "${{ secrets.HIROBA_RELEASE_PRIVATE_KEY }}"
-    permissions: {contents: write, pull-requests: write}
+    permissions: {contents: write, pull-requests: write, actions: read}

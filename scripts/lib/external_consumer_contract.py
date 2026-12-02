@@ -206,7 +206,7 @@ jobs:
         with: {{repository: 7K-Hiroba/workflows, ref: {c}, path: producer}}
       - run: |
           [[ \"${{{{ github.run_attempt }}}}\" == 1 ]]
-          [[ \"${{{{ github.sha }}}}\" == \"${{{{ inputs.consumer-source-sha }}}}\"
+          [[ \"${{{{ github.sha }}}}\" == \"${{{{ inputs.consumer-source-sha }}}}\" ]]
           python3 producer/scripts/release-budget.py init --state budget.json --run-id \"${{{{ github.run_id }}}}\" --run-attempt 1 --source-sha \"${{{{ github.sha }}}}\" --workflow-sha {c} --started-at \"${{{{ steps.budget.outputs.started-at }}}}\" --stages select,plan,evidence,publish,indexes,channels,result
           python3 producer/scripts/release-budget.py schedule --state budget.json --stage-reservation select=180 --stage-reservation plan=60 --stage-reservation evidence=600 --stage-reservation publish=510 --stage-reservation indexes=120 --stage-reservation channels=120 --stage-reservation result=60
           python3 producer/scripts/render-external-consumer-contract.py check-caller --candidate-sha {c} --caller .github/workflows/contract.yml
@@ -221,6 +221,7 @@ jobs:
       budget-started-at: \"${{{{ needs.preflight.outputs.started-at }}}}\"
     secrets:
       release-private-key: \"${{{{ secrets.HIROBA_RELEASE_PRIVATE_KEY }}}}\"
+    permissions: {{contents: write, pull-requests: write, actions: read}}
   release:
     needs: [preflight, select]
     uses: 7K-Hiroba/workflows/.github/workflows/release.yml@{c}

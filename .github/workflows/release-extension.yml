@@ -190,7 +190,7 @@ jobs:
             evidence/extension.release.yaml
           retention-days: 30
   ui:
-    if: always() && needs.budget.result == 'success' && inputs.ui-enabled && (inputs.backend-enabled == false || needs.backend.result == 'success')
+    if: always() && needs.budget.result == 'success' && needs.ready.result == 'success' && needs.approval.result == 'success' && inputs.ui-enabled && (inputs.backend-enabled == false || needs.backend.result == 'success')
     needs: [budget, backend, ready, approval]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -330,16 +330,22 @@ jobs:
           retention-days: 30
   result:
     if: always()
-    needs: [budget, backend, ui]
+    needs: [budget, backend, ready, approval, ui]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     outputs: {status: "${{ steps.result.outputs.status }}"}
     steps:
       - id: result
-        env: {BACKEND: "${{ needs.backend.result }}", UI: "${{ needs.ui.result }}"}
+        env:
+          BUDGET: "${{ needs.budget.result }}"
+          BACKEND: "${{ needs.backend.result }}"
+          READY: "${{ needs.ready.result }}"
+          APPROVAL: "${{ needs.approval.result }}"
+          UI: "${{ needs.ui.result }}"
         run: |
           [[ "${{ inputs.backend-enabled }}" == true || "${{ inputs.ui-enabled }}" == true ]] || { echo "at least one extension component must be enabled" >&2; exit 2; }
           status=success
+          [[ "$BUDGET" == success && "$READY" == success && "$APPROVAL" == success ]] || status=failure
           [[ "${{ inputs.backend-enabled }}" != true || "$BACKEND" == success ]] || status=failure
           [[ "${{ inputs.ui-enabled }}" != true || "$UI" == success ]] || status=failure
           echo "status=$status" >> "$GITHUB_OUTPUT"

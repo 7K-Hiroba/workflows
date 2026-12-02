@@ -80,7 +80,7 @@ jobs:
           echo "deadline=$deadline" >> "$GITHUB_OUTPUT"
   publish:
     needs: [budget, test, stack, ready, approval]
-    if: always() && needs.budget.result == 'success' && (inputs.standalone == false || (needs.test.outputs.status == 'success' && needs.stack.outputs.status == 'success'))
+    if: always() && needs.budget.result == 'success' && needs.ready.result == 'success' && needs.approval.result == 'success' && (inputs.standalone == false || (needs.test.outputs.status == 'success' && needs.stack.outputs.status == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions: {contents: read, packages: write, id-token: write, attestations: write, actions: read, artifact-metadata: write}
@@ -250,16 +250,23 @@ jobs:
         with: {name: "artifact-chart-${{ inputs.chart }}", path: "evidence/artifact-chart-${{ inputs.chart }}.json", retention-days: 30}
   result:
     if: always()
-    needs: [budget, test, stack, publish]
+    needs: [budget, test, stack, ready, approval, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     outputs: {status: "${{ steps.result.outputs.status }}"}
     steps:
       - id: result
-        env: {TEST: "${{ needs.test.outputs.status }}", STACK: "${{ needs.stack.outputs.status }}", PUBLISH: "${{ needs.publish.result }}", STANDALONE: "${{ inputs.standalone }}"}
+        env:
+          BUDGET: "${{ needs.budget.result }}"
+          TEST: "${{ needs.test.outputs.status }}"
+          STACK: "${{ needs.stack.outputs.status }}"
+          READY: "${{ needs.ready.result }}"
+          APPROVAL: "${{ needs.approval.result }}"
+          PUBLISH: "${{ needs.publish.result }}"
+          STANDALONE: "${{ inputs.standalone }}"
         run: |
           status=success
-          [[ "$PUBLISH" == success ]] || status=failure
+          [[ "$BUDGET" == success && "$READY" == success && "$APPROVAL" == success && "$PUBLISH" == success ]] || status=failure
           [[ "$STANDALONE" != true || "$TEST" == success && "$STACK" == success ]] || status=failure
           echo "status=$status" >> "$GITHUB_OUTPUT"
           [[ "$status" == success ]] || exit 1

@@ -207,7 +207,9 @@ def finish_stage(
     if current < active_stage["startedMicros"]:
         raise BudgetError("clock skew within an active stage")
     active = _active_micros(state, now)
-    if active > BUDGET_SECONDS * MICROS:
+    # Passing evidence requires active time strictly below the 1,800-second
+    # ceiling. Reaching the ceiling is terminal exhaustion, even at exact 1800.
+    if active >= BUDGET_SECONDS * MICROS:
         status = "timed-out"
     if status == "timed-out":
         state["terminalStatus"] = "timed-out"
@@ -305,6 +307,11 @@ def resume(state: dict, *, now: int | float | Decimal) -> dict:
     return state
 
 
+def job_name_matches(actual: str, expected: str) -> bool:
+    """Match a local job ID or its external reusable-call display suffix exactly."""
+    return actual == expected or actual.endswith(" / " + expected)
+
+
 def observe_jobs(
     state: dict,
     jobs: Sequence[dict],
@@ -323,7 +330,10 @@ def observe_jobs(
     names = [job.get("name") for job in jobs]
     if any(not isinstance(name, str) or not name for name in names) or len(set(names)) != len(names):
         raise BudgetError("duplicate or missing Actions job name")
-    relevant = [job for job in jobs if job["name"] not in ignored]
+    relevant = [
+        job for job in jobs
+        if not any(job_name_matches(job["name"], ignored_name) for ignored_name in ignored)
+    ]
     active_statuses = {"queued", "waiting", "in_progress", "pending", "requested"}
     unfinished: list[dict] = []
     current = _micros(now)
@@ -350,7 +360,7 @@ def observe_jobs(
     if unfinished and len(waiting) == len(unfinished):
         declared_waiting = [
             name for name in waiting
-            if any(name == protected or name.endswith(" / " + protected) for protected in protected_jobs)
+            if any(job_name_matches(name, protected) for protected in protected_jobs)
         ]
         if len(declared_waiting) != len(waiting):
             raise BudgetError("unknown waiting job cannot pause the clock")
@@ -404,6 +414,8 @@ def terminal_evidence(
     active_seconds = _seconds(active, ceil=True)
     if status not in {"passed", "failed", "timed-out"}:
         raise BudgetError("invalid terminal status")
+    if status == "passed" and state["activeStage"] is not None and remaining(state, now=current) <= 0:
+        raise BudgetError("cannot report success while work is active with zero remaining budget")
     if active_seconds >= BUDGET_SECONDS and status == "passed":
         status = "timed-out"
     document = {
@@ -460,6 +472,8 @@ def validate_ledger(
         if checkpoint["remainingSeconds"] > BUDGET_SECONDS or checkpoint["remainingSeconds"] > previous_remaining:
             raise BudgetError("remaining budget increased or overflowed")
         previous_remaining = checkpoint["remainingSeconds"]
+        if checkpoint.get("status") == "passed" and checkpoint["remainingSeconds"] <= 0:
+            raise BudgetError("passing checkpoint with zero remaining budget is inconsistent")
         if checkpoint.get("status") != "passed":
             raise BudgetError("a failed or timed-out stage cannot authorize a release")
     if terminal.get("status") != "passed" or terminal.get("observationsComplete") is not True:

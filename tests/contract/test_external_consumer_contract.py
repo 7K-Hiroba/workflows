@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -75,6 +76,59 @@ class ExternalConsumerContractTests(unittest.TestCase):
             with self.subTest(invalid=invalid[-100:]):
                 with self.assertRaises(ValueError):
                     validate_external_references(invalid, candidate_sha=C)
+
+    def test_preflight_shell_syntax_and_execution_gate_reusable_calls(self) -> None:
+        rendered = render_consumer_workflow(binding())
+        workflow = yaml.safe_load(rendered)
+        script = next(
+            step["run"] for step in workflow["jobs"]["preflight"]["steps"]
+            if "check-caller" in step.get("run", "")
+        )
+        syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        self.assertEqual(workflow["jobs"]["select"]["needs"], ["preflight"])
+        self.assertEqual(workflow["jobs"]["release"]["needs"], ["preflight", "select"])
+        for name, attempt, observed_source in (("valid", "1", SOURCE), ("wrong-attempt", "2", SOURCE), ("wrong-source", "1", OTHER)):
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    caller = root / ".github/workflows/contract.yml"
+                    caller.parent.mkdir(parents=True)
+                    caller.write_text(rendered)
+                    (root / "producer").symlink_to(ROOT, target_is_directory=True)
+                    replacements = {
+                        "${{ github.run_attempt }}": attempt,
+                        "${{ github.sha }}": observed_source,
+                        "${{ inputs.consumer-source-sha }}": SOURCE,
+                        "${{ github.run_id }}": "123",
+                        "${{ steps.budget.outputs.started-at }}": str(int(time.time())),
+                    }
+                    executable = script
+                    for expression, value in replacements.items():
+                        executable = executable.replace(expression, value)
+                    result = subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", executable], cwd=root,
+                        text=True, capture_output=True, check=False,
+                    )
+                    if name == "valid":
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertTrue((root / "budget.json").is_file())
+                        self.assertIn('"status": "passed"', result.stdout)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse((root / "budget.json").exists(), "no budget/caller work may follow a rejected guard")
+
+    def test_external_caller_has_minimal_explicit_permissions(self) -> None:
+        workflow = yaml.safe_load(render_consumer_workflow(binding()))
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(
+            workflow["jobs"]["select"]["permissions"],
+            {"contents": "write", "pull-requests": "write", "actions": "read"},
+        )
+        self.assertEqual(workflow["jobs"]["watchdog"]["permissions"], {"contents": "read", "actions": "read"})
+        self.assertNotIn("packages", workflow["jobs"]["select"]["permissions"])
+        self.assertNotIn("id-token", workflow["jobs"]["select"]["permissions"])
+        self.assertNotIn("attestations", workflow["jobs"]["select"]["permissions"])
 
     def test_conditional_lanes_are_parallel_isolated_and_not_duplicate(self) -> None:
         changed = (

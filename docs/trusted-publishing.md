@@ -16,7 +16,7 @@ No GHCR operation is performed during repository setup. Rehearsal publication an
 
 ## Thirty-minute active-execution budget
 
-Each release-please, coordinated release, and protected library-release run has a **1,800-second active wall-clock ceiling**, not 30 minutes per job. Parallel jobs in one active stage count once. The canonical clock starts at the initial budget job and includes subsequent queue, setup, polling, readback, signing, and ambiguous states.
+Each release-please, coordinated release, and protected library-release run has a **1,800-second active wall-clock ceiling**, not 30 minutes per job. Reaching 1,800 active seconds is terminal exhaustion; passing checkpoint, terminal, and validation evidence all require active time strictly below 1,800 seconds. Parallel jobs in one active stage count once. The canonical clock starts at the initial budget job and includes subsequent queue, setup, polling, readback, signing, and ambiguous states.
 
 Only the single declared protected environment wait is excluded. If any other release job is queued/running, the clock continues. The excluded interval is reported as `protectedWaitOrQueueSeconds`, not as exact reviewer think time. Post-approval work receives the preserved remaining deadline, never a new 30-minute allowance.
 

@@ -65,6 +65,33 @@ class ReleaseBudgetTests(unittest.TestCase):
         self.assertEqual(checkpoint["activeSeconds"], 1)
         self.assertEqual(checkpoint["remainingSeconds"], 1799)
 
+    def test_finish_terminal_and_validation_share_fail_closed_1800_boundary(self) -> None:
+        for elapsed, expected_status, expected_remaining in ((1799, "passed", 1), (1800, "timed-out", 0), (1801, "timed-out", 0)):
+            with self.subTest(elapsed=elapsed):
+                value = state(stages=("plan", "result"))
+                begin_stage(value, "plan", 60, now=0)
+                checkpoint = finish_stage(value, "plan", now=elapsed)
+                terminal = terminal_evidence(value, now=elapsed, status="passed")
+                self.assertEqual(checkpoint["status"], expected_status)
+                self.assertEqual(checkpoint["remainingSeconds"], expected_remaining)
+                self.assertEqual(terminal["status"], expected_status)
+                if expected_status == "passed":
+                    self.assertTrue(validate_ledger([checkpoint], terminal=terminal, expected_stages=["plan"]))
+                else:
+                    with self.assertRaises(BudgetError):
+                        validate_ledger([checkpoint], terminal=terminal, expected_stages=["plan"])
+
+    def test_inconsistent_zero_remaining_passing_ledger_is_rejected(self) -> None:
+        value = state(stages=("plan", "result"))
+        begin_stage(value, "plan", 60, now=0)
+        plan = finish_stage(value, "plan", now=1)
+        begin_stage(value, "result", 60, now=1)
+        result = finish_stage(value, "result", now=2)
+        result["remainingSeconds"] = 0
+        terminal = terminal_evidence(value, now=2, status="passed")
+        with self.assertRaisesRegex(BudgetError, "remaining|exhausted|inconsistent"):
+            validate_ledger([plan, result], terminal=terminal, expected_stages=["plan", "result"])
+
     def test_parallel_overlap_counts_once_and_serial_stages_accumulate(self) -> None:
         self.assertEqual(active_union_seconds([(0, 10), (5, 15), (20, 25)]), 20)
         self.assertEqual(active_union_seconds([(0.1, 1.0), (0.5, 2.0)]), 2)
@@ -245,6 +272,19 @@ class ReleaseBudgetTests(unittest.TestCase):
         self.assertTrue(observe_jobs(value, running, now=70, protected_jobs=["approval"], ignored_jobs=["watchdog", "result"]))
         self.assertEqual(remaining(value, now=70), 1790)
         self.assertEqual(value["excludedProtectedWaitSeconds"], 60)
+
+    def test_watchdog_ignores_prefixed_self_but_not_similar_or_real_work(self) -> None:
+        value = state(now=0)
+        jobs = [
+            {"name": "release / watchdog", "status": "in_progress", "started_at": "1970-01-01T00:00:00Z", "completed_at": None},
+            {"name": "release / result", "status": "queued", "started_at": None, "completed_at": None},
+        ]
+        self.assertFalse(observe_jobs(value, jobs, now=1, protected_jobs=["approval"], ignored_jobs=["watchdog", "result"]))
+        for name in ("release / watchdog-child", "other / tests", "release / watchdog / child"):
+            with self.subTest(name=name):
+                control = state(now=0)
+                work = [{"name": name, "status": "queued", "started_at": None, "completed_at": None}]
+                self.assertTrue(observe_jobs(control, work, now=1, protected_jobs=["approval"], ignored_jobs=["watchdog", "result"]))
 
     def test_watchdog_unknown_queue_duplicate_and_missing_timestamp_fail_closed(self) -> None:
         cases = (

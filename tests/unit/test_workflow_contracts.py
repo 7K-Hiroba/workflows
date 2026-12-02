@@ -952,6 +952,49 @@ exit 2
             with self.subTest(name=name):
                 self.assertTrue(os.access(ROOT / "scripts" / name, os.X_OK), name)
 
+    def test_filtered_release_selection_is_opt_in_and_push_and_library_stay_unfiltered(self) -> None:
+        path = WORKFLOWS / "release-please.yml"
+        workflow = yaml.safe_load(path.read_text())
+        inputs = workflow.get("on", workflow.get(True, {}))["workflow_call"]["inputs"]
+        self.assertEqual(inputs["component-path"], {"type": "string", "default": ""})
+        steps = workflow["jobs"]["propose"]["steps"]
+        by_id = {step.get("id"): step for step in steps if step.get("id")}
+        self.assertIn("inputs.component-path == ''", by_id["select"]["if"])
+        self.assertEqual(by_id["select"]["uses"], "googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7")
+        self.assertNotIn("path", by_id["select"]["with"])
+        filtered = by_id["select-filtered"]
+        self.assertIn("inputs.component-path != ''", filtered["if"])
+        self.assertIn("inputs.library-mode == false", filtered["if"])
+        self.assertIn("reconcile-release-pr.py select", filtered["run"])
+        self.assertIn("--component-path", filtered["run"])
+        self.assertIn("release-selection.json", filtered["run"])
+        for forbidden in ("--release-as", "--release-type", "--component ", "--dry-run"):
+            self.assertNotIn(forbidden, filtered["run"])
+        self.assertIn("component-path", by_id["gate"]["run"])
+        self.assertIn("LIBRARY_MODE", by_id["gate"]["run"])
+
+        commands = [step.get("run", "") for step in steps]
+        install = next(command for command in commands if "npm ci" in command and "release-please-contract" in command)
+        for option in ("--ignore-scripts", "--no-audit", "--no-fund"):
+            self.assertIn(option, install)
+        setup_node = next(step for step in steps if str(step.get("uses", "")).startswith("actions/setup-node@"))
+        self.assertEqual(setup_node["uses"], "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1")
+        self.assertIn("inputs.component-path != ''", setup_node["if"])
+        self.assertIn("--selector-evidence", by_id["resolve"]["run"])
+        evidence = next(step for step in steps if "release-selection-evidence-" in str(step.get("with", {}).get("name", "")))
+        self.assertEqual(evidence["with"]["path"], "${{ runner.temp }}/release-selection.json")
+        self.assertEqual(evidence["with"]["if-no-files-found"], "error")
+
+        caller_path = ROOT / "scaffold/.github/workflows/release-please.yml.template"
+        caller = yaml.safe_load(caller_path.read_text())
+        dispatch = caller.get("on", caller.get(True, {}))["workflow_dispatch"]["inputs"]["component-path"]
+        self.assertEqual(dispatch["type"], "string")
+        self.assertIs(dispatch["required"], True)
+        self.assertNotIn("default", dispatch)
+        self.assertEqual(caller["jobs"]["propose"]["with"]["component-path"], "${{ inputs.component-path }}")
+        library = yaml.safe_load((WORKFLOWS / "library-release-please.yml").read_text())
+        self.assertNotIn("component-path", library["jobs"]["propose"]["with"])
+
     def test_release_reconciliation_serializes_and_scopes_the_exact_app(self) -> None:
         path = WORKFLOWS / "release-please.yml"
         workflow = yaml.safe_load(path.read_text())

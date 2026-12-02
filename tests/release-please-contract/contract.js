@@ -87,12 +87,15 @@ async function manifestContract(scenario) {
     }
   };
   // buildPullRequests/buildChangeSet are the substantive release-pr --dry-run operations.
+  const manifestOptions = {logger};
+  if (scenario.component) manifestOptions.component = scenario.component;
   const manifest = await Manifest.fromManifest(
     github,
     'main',
     'release-please-config.json',
     '.release-please-manifest.json',
-    {logger}
+    manifestOptions,
+    scenario.path
   );
   const pullRequests = await manifest.buildPullRequests();
   const changes = {};

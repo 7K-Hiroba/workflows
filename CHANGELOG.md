@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.4.0](https://github.com/7K-Hiroba/workflows/compare/v2.3.3...v2.4.0) (2026-12-02)
+
+
+### Features
+
+* support filtered release PR selection ([#72](https://github.com/7K-Hiroba/workflows/issues/72)) ([c28a198](https://github.com/7K-Hiroba/workflows/commit/c28a198069d9f43cc3749f2a8581f33971647881))
+
 ## [2.3.3](https://github.com/7K-Hiroba/workflows/compare/v2.3.2...v2.3.3) (2026-12-01)
 
 

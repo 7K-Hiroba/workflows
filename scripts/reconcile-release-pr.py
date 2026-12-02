@@ -26,6 +26,14 @@ SCRIPT_ROOT = Path(__file__).resolve().parent
 PRODUCER_ROOT = SCRIPT_ROOT.parent
 sys.path.insert(0, str(SCRIPT_ROOT))
 from lib.paths import confined_path  # noqa: E402
+from lib.release_selection import (  # noqa: E402
+    RELEASE_PLEASE_INTEGRITY,
+    RELEASE_PLEASE_VERSION,
+    SELECTOR_SCHEMA,
+    sha256_digest,
+    unique_json,
+    validate_component_path,
+)
 from lib.required_checks import (  # noqa: E402
     derive_required_checks,
     matched_ruleset_receipt,
@@ -68,6 +76,12 @@ TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_EN
 TOKEN_PERMISSIONS = {"contents": "write", "pull-requests": "write"}
 POST_PUSH_READBACK_DEADLINE_SECONDS = 10.0
 POST_PUSH_READBACK_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
+SELECTOR_KEYS = {
+    "schema", "repository", "baseSha", "workflowSha", "runId", "runAttempt", "componentPath",
+    "cliVersion", "packageIntegrity", "cliSha256", "configSha256", "manifestSha256",
+    "actionPrNumber", "selectionSha", "selectionProof", "changedPaths", "selectedVersions",
+}
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def git(repo: Path, *args: str, env: dict[str, str] | None = None, cwd: Path | None = None) -> str:
@@ -158,6 +172,54 @@ def api_selection_proof(repo: Path, selection: str, raw: Any) -> dict[str, Any]:
     return proof
 
 
+def validate_selector_evidence(
+    repo: Path,
+    selector: Any,
+    *,
+    repository: str,
+    expected_base: str,
+    workflow_sha: str,
+    run_id: str,
+    run_attempt: str,
+    component_path: str,
+) -> dict[str, Any]:
+    if not isinstance(selector, dict) or set(selector) != SELECTOR_KEYS:
+        raise ValueError("filtered selector evidence is missing or has an unexpected schema")
+    if not component_path:
+        raise ValueError("filtered selector evidence requires an explicit component path")
+    expected = {
+        "schema": SELECTOR_SCHEMA, "repository": repository, "baseSha": expected_base,
+        "workflowSha": workflow_sha, "runId": run_id, "runAttempt": run_attempt,
+        "componentPath": component_path, "cliVersion": RELEASE_PLEASE_VERSION,
+        "packageIntegrity": RELEASE_PLEASE_INTEGRITY,
+    }
+    for key, value in expected.items():
+        if selector.get(key) != value:
+            raise ValueError(f"filtered selector evidence has unexpected {key}")
+    if type(selector.get("actionPrNumber")) is not int or selector["actionPrNumber"] <= 0:
+        raise ValueError("filtered selector evidence actionPrNumber must be a positive integer")
+    full_sha(selector.get("selectionSha"), "filtered selector selection SHA")
+    for key in ("cliSha256", "configSha256", "manifestSha256"):
+        if not isinstance(selector.get(key), str) or not DIGEST.fullmatch(selector[key]):
+            raise ValueError(f"filtered selector evidence {key} must be a SHA-256 digest")
+    entries = tree_entries(repo, expected_base)
+    for key, path in (("configSha256", "release-please-config.json"), ("manifestSha256", ".release-please-manifest.json")):
+        entry = entries.get(path)
+        if entry is None or selector[key] != sha256_digest(blob(repo, entry)):
+            raise ValueError(f"filtered selector evidence {key} does not match the exact base")
+    if not isinstance(selector.get("changedPaths"), list) or any(not isinstance(path, str) for path in selector["changedPaths"]):
+        raise ValueError("filtered selector evidence changedPaths must be a string list")
+    if selector["changedPaths"] != sorted(set(selector["changedPaths"])):
+        raise ValueError("filtered selector evidence changedPaths must be sorted and unique")
+    if not isinstance(selector.get("selectedVersions"), dict):
+        raise ValueError("filtered selector evidence selectedVersions must be a mapping")
+    with tempfile.TemporaryDirectory(prefix="hiroba-filtered-selector-base-") as temporary:
+        stage = Path(temporary) / "base"
+        archive_tree(repo, expected_base, stage)
+        validate_component_path(stage, component_path)
+    return selector
+
+
 def require_strict_rulesets(rulesets: list[dict[str, Any]], required_contexts: set[str]) -> dict[str, Any]:
     return require_exact_strict_rulesets(rulesets, required_contexts)
 
@@ -177,6 +239,8 @@ def resolve_release_pr(
     expected_base: str,
     action_pr_number: int | None,
     selection_sha: str = "",
+    component_path: str = "",
+    selector: dict[str, Any] | None = None,
     app: dict[str, Any],
     workflow_sha: str,
     run_id: str,
@@ -187,6 +251,12 @@ def resolve_release_pr(
     run_id, run_attempt = validate_run_identity(run_id, run_attempt)
     expected_base = full_sha(expected_base, "event main SHA")
     workflow_sha = full_sha(workflow_sha, "producer workflow SHA")
+    if component_path or selector is not None:
+        selector = validate_selector_evidence(
+            repo, selector, repository=repository, expected_base=expected_base,
+            workflow_sha=workflow_sha, run_id=run_id, run_attempt=run_attempt,
+            component_path=component_path,
+        )
     derivation = derive_at_revision(repo, expected_base, workflow_sha)
     required_contexts = set(derivation["requiredContexts"])
     matched = require_strict_rulesets(transport.rulesets(repository), required_contexts)
@@ -227,7 +297,18 @@ def resolve_release_pr(
     proof = api_selection_proof(repo, selection, transport.commit_proof(repository, selection))
     if commit_parents(repo, selection) != [base]:
         raise ValueError("selection commit proof does not have the exact base as its only parent")
-    return {
+    if selector is not None:
+        if action_pr_number is None or int(action_pr_number) != selector["actionPrNumber"]:
+            raise ValueError("filtered selector evidence action PR number is missing or disagrees with resolution")
+        if not selection_sha or selection_sha != selector["selectionSha"]:
+            raise ValueError("filtered selector evidence selection SHA is missing or disagrees with resolution")
+        selected_versions = validate_selection_commit(repo, base, selection, proof, selector["componentPath"])
+        changed_paths = sorted(changed_entries(tree_entries(repo, base), tree_entries(repo, selection)))
+        if selector["changedPaths"] != changed_paths or selector["selectedVersions"] != selected_versions:
+            raise ValueError("filtered selector evidence differs from the independently validated selected delta")
+        if selector["selectionProof"] != proof:
+            raise ValueError("filtered selector evidence selection proof differs from authenticated API proof")
+    binding = {
         "schema": BINDING_SCHEMA, "repository": repository,
         "prNumber": int(pr["number"]), "actionPrNumber": action_pr_number, "baseRef": "main", "baseSha": base,
         "headRef": CANONICAL_BRANCH, "headSha": head, "selectionSha": selection_sha,
@@ -237,6 +318,9 @@ def resolve_release_pr(
         "requiredContexts": sorted(required_contexts), "requiredCheckDerivation": derivation,
         "generator": generator or {}, "deployable": False,
     }
+    if selector is not None:
+        binding["selector"] = selector
+    return binding
 
 
 def tree_entries(repo: Path, revision: str) -> dict[str, dict[str, str]]:
@@ -399,7 +483,9 @@ def validate_manifest_change(before: bytes | None, after: bytes | None) -> dict[
     return new
 
 
-def validate_selection_commit(repo: Path, base: str, selection: str, proof: Any) -> dict[str, str]:
+def validate_selection_commit(
+    repo: Path, base: str, selection: str, proof: Any, component_path: str = "",
+) -> dict[str, str]:
     validate_selection_proof(repo, selection, proof)
     if commit_parents(repo, selection) != [base]:
         raise ValueError("action-produced selection must have the exact base as its only parent")
@@ -413,6 +499,8 @@ def validate_selection_commit(repo: Path, base: str, selection: str, proof: Any)
         rule = allowlist.get(path)
         if rule is None:
             raise ValueError(f"unexpected B→H selected-head path: {path}")
+        if component_path and not rule.get("manifest") and rule.get("package") != component_path:
+            raise ValueError(f"filtered selection changed a path outside {component_path}: {path}")
         before, after = blob(repo, old), blob(repo, new)
         if rule.get("manifest"):
             selected = validate_manifest_change(before, after)
@@ -440,7 +528,145 @@ def validate_selection_commit(repo: Path, base: str, selection: str, proof: Any)
             expected = SYNC.render_marked_source(Path(path), blob(repo, old), expected_version).encode("utf-8")
             if blob(repo, new) != expected:
                 raise ValueError(f"marked selected source has more than its canonical version update: {path}")
+    if component_path:
+        old, new = changes[".release-please-manifest.json"]
+        before = json.loads(blob(repo, old))
+        after = json.loads(blob(repo, new))
+        changed_packages = [path for path in before if before[path] != after[path]]
+        if changed_packages != [component_path]:
+            raise ValueError(
+                f"filtered selection must change exactly manifest package {component_path}, got {changed_packages}"
+            )
     return selected
+
+
+def resolve_filtered_selection(
+    transport: Any,
+    repo: Path,
+    *,
+    repository: str,
+    expected_base: str,
+    component_path: str,
+) -> dict[str, Any]:
+    """Independently resolve one fresh canonical App PR; CLI stdout is not selection evidence."""
+    candidates = transport.list_release_prs(repository)
+    if len(candidates) != 1:
+        raise ValueError(f"expected exactly one open filtered Release PR, found {len(candidates)}")
+    pr = candidates[0]
+    expected = {
+        "state": "open", "draft": False, "baseRef": "main", "headRef": CANONICAL_BRANCH,
+        "headRepository": repository, "repository": repository, "author": APP_NAME,
+    }
+    for key, value in expected.items():
+        if pr.get(key) != value:
+            raise ValueError(f"filtered Release PR has unexpected {key}: {pr.get(key)!r}")
+    base = full_sha(pr.get("baseSha"), "filtered PR base SHA")
+    head = full_sha(pr.get("headSha"), "filtered PR head SHA")
+    if base != expected_base:
+        raise ValueError("filtered Release PR base does not equal the exact selection base")
+    if transport.remote_sha(repo, "main") != base or transport.remote_sha(repo, CANONICAL_BRANCH) != head:
+        raise ValueError("filtered Release PR remote base or head moved during selection")
+    transport.fetch(repo, base, head)
+    commits = git(repo, "rev-list", "--reverse", base + ".." + head).splitlines()
+    if commits != [head] or commit_parents(repo, head) != [base]:
+        raise ValueError("filtered Release PR must contain exactly one selection commit at the exact base")
+    proof = api_selection_proof(repo, head, transport.commit_proof(repository, head))
+    selected_versions = validate_selection_commit(repo, base, head, proof, component_path)
+    return {
+        "actionPrNumber": int(pr["number"]),
+        "selectionSha": head,
+        "selectionProof": proof,
+        "changedPaths": sorted(changed_entries(tree_entries(repo, base), tree_entries(repo, head))),
+        "selectedVersions": selected_versions,
+    }
+
+
+def select_filtered_release_pr(
+    transport: Any,
+    repo: Path,
+    *,
+    repository: str,
+    expected_base: str,
+    workflow_sha: str,
+    component_path: str,
+    run_id: str,
+    run_attempt: str,
+    app: dict[str, Any],
+    package_path: Path,
+    lockfile: Path,
+) -> dict[str, Any]:
+    """Execute only the official locked manifest-path CLI route and record independent API evidence."""
+    validate_app_identity(app)
+    run_id, run_attempt = validate_run_identity(run_id, run_attempt)
+    base = full_sha(expected_base, "filtered selection base")
+    workflow_sha = full_sha(workflow_sha, "producer workflow SHA")
+    if git(repo, "rev-parse", "HEAD") != base:
+        raise ValueError("filtered selection checkout HEAD differs from the exact event base")
+    if transport.remote_sha(repo, "main") != base:
+        raise ValueError("remote main moved before filtered selection")
+    if git(repo, "status", "--porcelain", "--", "release-please-config.json", ".release-please-manifest.json"):
+        raise ValueError("filtered selection config or manifest differs from the reviewed checkout")
+    entries = tree_entries(repo, base)
+    config_bytes = blob(repo, entries["release-please-config.json"])
+    manifest_bytes = blob(repo, entries[".release-please-manifest.json"])
+    if (repo / "release-please-config.json").read_bytes() != config_bytes or (repo / ".release-please-manifest.json").read_bytes() != manifest_bytes:
+        raise ValueError("filtered selection working config/manifest bytes differ from exact base")
+    with tempfile.TemporaryDirectory(prefix="hiroba-filtered-selection-base-") as temporary:
+        stage = Path(temporary) / "base"
+        archive_tree(repo, base, stage)
+        component_path = validate_component_path(stage, component_path)
+
+    package_path = package_path.resolve()
+    executable = package_path / "build/src/bin/release-please.js"
+    lockfile = lockfile.resolve()
+    if not executable.is_file() or not lockfile.is_file():
+        raise ValueError("locked release-please CLI or lockfile is missing")
+    package = unique_json((package_path / "package.json").read_bytes(), "release-please package")
+    lock = unique_json(lockfile.read_bytes(), "release-please lockfile")
+    locked = lock.get("packages", {}).get("node_modules/release-please", {})
+    expected_lock = {
+        "version": RELEASE_PLEASE_VERSION,
+        "resolved": "https://registry.npmjs.org/release-please/-/release-please-17.6.0.tgz",
+        "integrity": RELEASE_PLEASE_INTEGRITY,
+    }
+    if package.get("version") != RELEASE_PLEASE_VERSION or any(locked.get(key) != value for key, value in expected_lock.items()):
+        raise ValueError("installed release-please CLI does not match the official locked package integrity")
+    for item in lock.get("packages", {}).values():
+        if "git+" in str(item.get("resolved", "")):
+            raise ValueError("Git dependencies are forbidden in the release-please selector lockfile")
+    version = subprocess.run(
+        ["node", str(executable), "--version"], text=True, capture_output=True, check=False, timeout=30,
+    )
+    if version.returncode or version.stdout.strip() != RELEASE_PLEASE_VERSION:
+        raise ValueError("release-please CLI version readback does not equal 17.6.0")
+
+    token = os.environ.get("HIROBA_APP_TOKEN", "")
+    if not token or os.environ.get("GH_TOKEN") != token:
+        raise ValueError("filtered selection requires the same scoped App token for API and Git transport")
+    command = [
+        "node", str(executable), "release-pr",
+        f"--repo-url={repository}", f"--token={token}", "--target-branch=main",
+        "--config-file=release-please-config.json", "--manifest-file=.release-please-manifest.json",
+        f"--path={component_path}", "--local", f"--local-path={repo}",
+    ]
+    with ephemeral_askpass() as env:
+        selected = subprocess.run(command, text=True, capture_output=True, check=False, env=env, timeout=600)
+    if selected.returncode:
+        detail = (selected.stderr or selected.stdout).strip().replace(token, "***")
+        raise ValueError(f"official filtered release-please CLI failed: {detail}")
+    if transport.remote_sha(repo, "main") != base:
+        raise ValueError("remote main moved during filtered selection")
+    resolved = resolve_filtered_selection(
+        transport, repo, repository=repository, expected_base=base, component_path=component_path,
+    )
+    return {
+        "schema": SELECTOR_SCHEMA, "repository": repository, "baseSha": base,
+        "workflowSha": workflow_sha, "runId": run_id, "runAttempt": run_attempt,
+        "componentPath": component_path, "cliVersion": RELEASE_PLEASE_VERSION,
+        "packageIntegrity": RELEASE_PLEASE_INTEGRITY, "cliSha256": sha256_digest(executable.read_bytes()),
+        "configSha256": sha256_digest(config_bytes), "manifestSha256": sha256_digest(manifest_bytes),
+        **resolved,
+    }
 
 
 def commit_parents(repo: Path, commit: str) -> list[str]:
@@ -567,7 +793,24 @@ def validate_head(repo: Path, binding: dict[str, Any]) -> tuple[str, dict[str, s
             raise ValueError("fresh action-produced selection must equal the API head and have no unexplained commits")
     elif len(commits) < 2 and binding.get("actionPrNumber") is None:
         raise ValueError("an existing PR without new selection output requires a verified reconciliation chain")
-    selected = validate_selection_commit(repo, base, commits[0], binding.get("selectionProof"))
+    selector = binding.get("selector")
+    if selector is not None and not isinstance(selector, dict):
+        raise ValueError("filtered selector evidence must be a mapping")
+    component_path = selector.get("componentPath", "") if isinstance(selector, dict) else ""
+    selected = validate_selection_commit(repo, base, commits[0], binding.get("selectionProof"), component_path)
+    if isinstance(selector, dict):
+        if (
+            commits != [head] or binding.get("selectionSha") != head
+            or selector.get("selectionSha") != head
+        ):
+            raise ValueError("filtered selection requires exactly one fresh selection head and no reconciliation commits")
+        if selector.get("selectionProof") != binding.get("selectionProof"):
+            raise ValueError("filtered selector evidence does not match the selected commit or proof")
+        if selector.get("actionPrNumber") != binding.get("actionPrNumber"):
+            raise ValueError("filtered selector evidence action PR number differs from the binding")
+        changed_paths = sorted(changed_entries(tree_entries(repo, base), tree_entries(repo, commits[0])))
+        if selector.get("changedPaths") != changed_paths or selector.get("selectedVersions") != selected:
+            raise ValueError("filtered selector evidence does not match the validated selected delta")
     parent = commits[0]
     for commit in commits[1:]:
         historical_workflow, historical_records = validate_reconciliation_commit(repo, base, commit, parent)
@@ -692,6 +935,15 @@ def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
     if binding.get("tokenScope") != expected_token_scope:
         raise ValueError("reconciliation token scope must exactly match the current repository and permissions")
     base, head = binding["baseSha"], binding["headSha"]
+    selector = binding.get("selector")
+    if selector is not None:
+        if not isinstance(selector, dict):
+            raise ValueError("filtered selector evidence must be a mapping")
+        validate_selector_evidence(
+            repo, selector, repository=binding.get("repository", ""), expected_base=base,
+            workflow_sha=binding.get("workflowSha", ""), run_id=run_id, run_attempt=run_attempt,
+            component_path=selector.get("componentPath", ""),
+        )
     _, _ = validate_head(repo, binding)
     workflow_sha = full_sha(binding.get("workflowSha"), "producer workflow SHA")
     with tempfile.TemporaryDirectory(prefix="hiroba-release-pr-generate-") as temporary:
@@ -722,11 +974,17 @@ def generate_candidate(repo: Path, binding: dict[str, Any]) -> dict[str, Any]:
             "requiredContexts": binding["requiredContexts"],
             "requiredCheckDerivation": binding["requiredCheckDerivation"],
         }
+        if selector is not None:
+            candidate["selector"] = selector
         if not changed:
             if final_tree != pre_tree:
                 raise ValueError("no-op generation unexpectedly changed the exact merge tree")
             candidate.update({"status": "no-op", "headSha": head, "current": True})
             return candidate
+        if selector is not None:
+            raise ValueError(
+                f"filtered selection unexpectedly produced generated output deltas: {changed}; no commit was created"
+            )
         if pre_tree != git(repo, "rev-parse", head + "^{tree}"):
             raise ValueError("fast-forward base/head invariant does not match the pre-generation merge")
         message = "\n".join([
@@ -808,6 +1066,8 @@ def push_candidate(
         if transport.remote_sha(repo, "main") != candidate["baseSha"] or transport.remote_sha(repo, CANONICAL_BRANCH) != candidate["headSha"]:
             raise ValueError("remote base/head moved before no-op readback")
         return {**candidate, "status": "no-op", "current": True, "remoteHeadSha": candidate["headSha"]}
+    if candidate.get("selector") is not None:
+        raise ValueError("filtered selection may only push a canonical no-op; generated commits are forbidden")
     if candidate["status"] != "commit-created":
         raise ValueError("only a validated generated-output commit can be pushed")
     repository = candidate["repository"]
@@ -823,6 +1083,8 @@ def push_candidate(
         "selectionProof": candidate.get("selectionProof"),
         "generator": candidate.get("generator", {}),
     }
+    if candidate.get("selector") is not None:
+        binding["selector"] = candidate["selector"]
     validate_head(repo, binding)
     transport.push_exact(repo, CANONICAL_BRANCH, candidate["headSha"], candidate["selectedHeadSha"])
     clock = time if clock is None else clock
@@ -940,6 +1202,8 @@ def main() -> int:
     resolve.add_argument("--expected-base", required=True)
     resolve.add_argument("--action-pr-number", type=int)
     resolve.add_argument("--selection-sha", default="")
+    resolve.add_argument("--component-path", default="")
+    resolve.add_argument("--selector-evidence", type=Path)
     resolve.add_argument("--app-id", required=True)
     resolve.add_argument("--app-slug", required=True)
     resolve.add_argument("--installation-id", required=True)
@@ -949,6 +1213,20 @@ def main() -> int:
     resolve.add_argument("--helm")
     resolve.add_argument("--helm-archive")
     resolve.add_argument("--pins")
+    select = commands.add_parser("select")
+    select.add_argument("--repo", type=Path, required=True)
+    select.add_argument("--output", type=Path, required=True)
+    select.add_argument("--repository", required=True)
+    select.add_argument("--expected-base", required=True)
+    select.add_argument("--component-path", required=True)
+    select.add_argument("--app-id", required=True)
+    select.add_argument("--app-slug", required=True)
+    select.add_argument("--installation-id", required=True)
+    select.add_argument("--workflow-sha", required=True)
+    select.add_argument("--run-id", required=True)
+    select.add_argument("--run-attempt", required=True)
+    select.add_argument("--package-path", type=Path, required=True)
+    select.add_argument("--lockfile", type=Path, required=True)
     for name in ("generate", "push", "verify"):
         command = commands.add_parser(name)
         command.add_argument("--repo", type=Path, required=True)
@@ -956,11 +1234,27 @@ def main() -> int:
         command.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        if args.command == "resolve":
+        if args.command == "select":
+            result = select_filtered_release_pr(
+                GitHubTransport(), args.repo.resolve(), repository=args.repository,
+                expected_base=args.expected_base, workflow_sha=args.workflow_sha,
+                component_path=args.component_path, run_id=args.run_id, run_attempt=args.run_attempt,
+                app={"appId": args.app_id, "appSlug": args.app_slug, "installationId": args.installation_id},
+                package_path=args.package_path, lockfile=args.lockfile,
+            )
+        elif args.command == "resolve":
+            selector = read_json(args.selector_evidence) if args.selector_evidence else None
+            action_pr_number = args.action_pr_number
+            selection_sha = args.selection_sha
+            if selector is not None:
+                if action_pr_number is not None or selection_sha:
+                    raise ValueError("filtered action PR and selection SHA must come only from selector evidence")
+                action_pr_number = selector.get("actionPrNumber")
+                selection_sha = selector.get("selectionSha", "")
             result = resolve_release_pr(
                 GitHubTransport(), args.repo.resolve(), repository=args.repository,
-                expected_base=args.expected_base, action_pr_number=args.action_pr_number,
-                selection_sha=args.selection_sha,
+                expected_base=args.expected_base, action_pr_number=action_pr_number,
+                selection_sha=selection_sha, component_path=args.component_path, selector=selector,
                 app={"appId": args.app_id, "appSlug": args.app_slug, "installationId": args.installation_id},
                 workflow_sha=args.workflow_sha, run_id=args.run_id, run_attempt=args.run_attempt,
                 generator={"helm": args.helm, "helmArchive": args.helm_archive, "pins": args.pins},
@@ -977,7 +1271,7 @@ def main() -> int:
         if args.command == "generate":
             return 0
         return 0 if result.get("current", True) else 2
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
 

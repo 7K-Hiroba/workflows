@@ -279,6 +279,34 @@ class ReleasePRReconciliationTests(unittest.TestCase):
         value.update(overrides)
         return value
 
+    def selector_evidence(self, module, **overrides):
+        def revision_bytes(revision: str, path: str) -> bytes:
+            return subprocess.check_output(["git", "-C", str(self.repo), "show", f"{revision}:{path}"])
+
+        config = revision_bytes(self.B, "release-please-config.json")
+        manifest = revision_bytes(self.B, ".release-please-manifest.json")
+        value = {
+            "schema": "inari.release-pr-selector.v1",
+            "repository": REPOSITORY,
+            "baseSha": self.B,
+            "workflowSha": NEW_R,
+            "runId": "123",
+            "runAttempt": "1",
+            "componentPath": "packages/app",
+            "cliVersion": "17.6.0",
+            "packageIntegrity": "sha512-ItzkkEBeEbKsCrx7N1QlADrCahoONA4WPlsOinSnXTkqUBIWlHC6+S28VJ9PaHy7ZPSJwSQsRuDjI0/HL5G6hw==",
+            "cliSha256": "sha256:" + "1" * 64,
+            "configSha256": "sha256:" + hashlib.sha256(config).hexdigest(),
+            "manifestSha256": "sha256:" + hashlib.sha256(manifest).hexdigest(),
+            "actionPrNumber": 7,
+            "selectionSha": self.S,
+            "selectionProof": selection_proof(self.S),
+            "changedPaths": git(self.repo, "diff", "--name-only", self.B, self.S).splitlines(),
+            "selectedVersions": json.loads(revision_bytes(self.S, ".release-please-manifest.json")),
+        }
+        value.update(overrides)
+        return value
+
     def resolve(self, module, **kwargs):
         options = {"selection_sha": self.S, "app": APP}
         options.update(kwargs)
@@ -482,6 +510,97 @@ class ReleasePRReconciliationTests(unittest.TestCase):
             git(self.remote, "rev-parse", "refs/heads/release-please--branches--main"),
             candidate["headSha"],
         )
+
+    def test_filtered_selection_requires_evidence_and_never_commits_generated_output(self) -> None:
+        module = load_module()
+        with self.assertRaisesRegex(ValueError, "selector evidence"):
+            self.resolve(module, component_path="packages/app")
+        with self.assertRaisesRegex(ValueError, "selector evidence|component path"):
+            self.resolve(module, selector=self.selector_evidence(module))
+
+        selector = self.selector_evidence(module)
+        binding = self.resolve(module, component_path="packages/app", selector=selector)
+        self.assertEqual(binding["selector"], selector)
+        before_commits = git(self.repo, "rev-list", "--all", "--count")
+        with self.assertRaisesRegex(ValueError, "filtered.*generated|generated.*filtered"):
+            self.generate(module, binding)
+        self.assertEqual(git(self.repo, "rev-list", "--all", "--count"), before_commits)
+        self.assertEqual(self.transport.push_count, 0)
+
+        unfiltered = self.generate(module)
+        self.assertEqual(unfiltered["status"], "commit-created")
+        self.assertNotIn("selector", unfiltered)
+        forged_history = {
+            **binding, "headSha": unfiltered["headSha"], "selectionSha": "",
+        }
+        with self.assertRaisesRegex(ValueError, "filtered.*exactly one|filtered.*head|filtered.*selection"):
+            self.generate(module, forged_history)
+        self.assertEqual(self.transport.push_count, 0)
+
+    def test_filtered_selector_evidence_is_bound_to_base_run_digests_and_selection(self) -> None:
+        module = load_module()
+        mutations = (
+            ("baseSha", "0" * 40),
+            ("workflowSha", "1" * 40),
+            ("runId", "999"),
+            ("runAttempt", "2"),
+            ("repository", "7K-Hiroba/other"),
+            ("componentPath", "packages/admission-example"),
+            ("cliVersion", "17.5.0"),
+            ("packageIntegrity", "sha512-forged"),
+            ("configSha256", "sha256:" + "0" * 64),
+            ("manifestSha256", "sha256:" + "0" * 64),
+            ("actionPrNumber", 8),
+            ("selectionSha", "0" * 40),
+            ("changedPaths", []),
+        )
+        for field, value in mutations:
+            with self.subTest(field=field):
+                selector = self.selector_evidence(module, **{field: value})
+                with self.assertRaisesRegex(ValueError, "selector|selection|PR|filtered"):
+                    self.resolve(module, component_path="packages/app", selector=selector)
+        selector = self.selector_evidence(module)
+        del selector["manifestSha256"]
+        with self.assertRaisesRegex(ValueError, "selector evidence"):
+            self.resolve(module, component_path="packages/app", selector=selector)
+
+    def test_filtered_pr_resolution_rejects_missing_multiple_wrong_author_and_moved_refs(self) -> None:
+        module = load_module()
+        for case in ("valid", "missing", "multiple", "wrong-author", "base-moved", "head-moved", "remote-head-moved"):
+            with self.subTest(case=case):
+                if case != "valid":
+                    self.temporary.cleanup()
+                    self.setUp()
+                    module = load_module()
+                if case == "missing":
+                    self.pr["state"] = "closed"
+                elif case == "multiple":
+                    self.transport.list_release_prs = lambda repository: [self.pr, {**self.pr, "number": 8}]
+                elif case == "wrong-author":
+                    self.pr["author"] = "human"
+                elif case == "base-moved":
+                    self.pr["baseSha"] = "0" * 40
+                elif case in {"head-moved", "remote-head-moved"}:
+                    (self.repo / "packages/app/CHANGELOG.md").write_text("# moved\n")
+                    moved = commit(self.repo, "chore: moved selection", api_selection=True)
+                    git(self.repo, "push", "--force", "origin", moved + ":refs/heads/" + CANONICAL_BRANCH)
+                    if case == "head-moved":
+                        self.pr["headSha"] = moved
+                if case == "valid":
+                    selected = module.resolve_filtered_selection(
+                        self.transport, self.repo, repository=REPOSITORY,
+                        expected_base=self.B, component_path="packages/app",
+                    )
+                    self.assertEqual(selected["actionPrNumber"], 7)
+                    self.assertEqual(selected["selectionSha"], self.S)
+                    self.assertEqual(selected["selectionProof"], selection_proof(self.S))
+                else:
+                    with self.assertRaisesRegex(ValueError, "exactly one|base|head|author|selection|commits"):
+                        module.resolve_filtered_selection(
+                            self.transport, self.repo, repository=REPOSITORY,
+                            expected_base=self.B, component_path="packages/app",
+                        )
+                self.assertEqual(self.transport.push_count, 0)
 
     def test_generate_cli_returns_zero_after_creating_valid_commit(self) -> None:
         module = load_module()

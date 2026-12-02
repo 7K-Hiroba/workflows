@@ -5,6 +5,7 @@ on:
       root: {type: string, default: .}
       app-id: {type: string, required: true}
       library-mode: {type: boolean, default: false}
+      component-path: {type: string, default: ""}
     secrets:
       release-private-key: {required: true}
     outputs:
@@ -48,7 +49,14 @@ jobs:
       - run: pip install --requirement .hiroba/workflows/requirements-dev.txt
       - name: Skip release merges
         id: gate
+        env:
+          COMPONENT_PATH: "${{ inputs.component-path }}"
+          LIBRARY_MODE: "${{ inputs.library-mode }}"
         run: |
+          if [[ "$LIBRARY_MODE" == true && -n "$COMPONENT_PATH" ]]; then
+            echo "filtered component-path selection is forbidden in library mode" >&2
+            exit 2
+          fi
           subject=$(git -C consumer log -1 --pretty=%s)
           parent=$(git -C consumer log -1 --pretty=%s HEAD^2 2>/dev/null || true)
           if grep -qiE '^chore(\(.*\))?: release' <<< "$subject" || grep -qiE '^chore(\(.*\))?: release' <<< "$parent"; then
@@ -132,7 +140,7 @@ jobs:
             --producer-root .hiroba/workflows --expected-workflow-sha "${{ job.workflow_sha }}" \
             --output "${{ runner.temp }}/required-checks.json"
       - name: Open or update aggregated Release PR
-        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true'
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.component-path == ''
         id: select
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
         with:
@@ -141,6 +149,30 @@ jobs:
           manifest-file: .release-please-manifest.json
           include-component-in-tag: true
           skip-github-release: true
+      - name: Install the locked filtered selector runtime
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false && inputs.component-path != ''
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: {node-version: "24.11.1"}
+      - name: Install official release-please with lockfile integrity and scripts disabled
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false && inputs.component-path != ''
+        run: npm ci --prefix .hiroba/workflows/tests/release-please-contract --ignore-scripts --no-audit --no-fund
+      - name: Open or update one path-filtered Release PR
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false && inputs.component-path != ''
+        id: select-filtered
+        env:
+          GH_TOKEN: "${{ steps.app.outputs.token }}"
+          HIROBA_APP_TOKEN: "${{ steps.app.outputs.token }}"
+          COMPONENT_PATH: "${{ inputs.component-path }}"
+        run: |
+          set -euo pipefail
+          python3 .hiroba/workflows/scripts/reconcile-release-pr.py select --repo consumer \
+            --output "${{ runner.temp }}/release-selection.json" --repository "${{ github.repository }}" \
+            --expected-base "${{ github.sha }}" --component-path "$COMPONENT_PATH" \
+            --workflow-sha "${{ job.workflow_sha }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --app-id "${{ inputs.app-id }}" --app-slug "${{ steps.app.outputs.app-slug }}" \
+            --installation-id "${{ steps.app.outputs.installation-id }}" \
+            --package-path .hiroba/workflows/tests/release-please-contract/node_modules/release-please \
+            --lockfile .hiroba/workflows/tests/release-please-contract/package-lock.json
       - name: Resolve and bind the exact Release PR
         if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
         id: resolve
@@ -149,6 +181,7 @@ jobs:
           HIROBA_APP_TOKEN: "${{ steps.app.outputs.token }}"
           ACTION_PR: "${{ steps.select.outputs.pr }}"
           ACTION_SELECTION_SHA: "${{ steps.select.outputs.sha }}"
+          COMPONENT_PATH: "${{ inputs.component-path }}"
         run: |
           set -euo pipefail
           readarray -t action_hint < <(python3 - <<'PY'
@@ -170,6 +203,9 @@ jobs:
           if [[ -n "$action_pr_number" ]]; then args+=(--action-pr-number "$action_pr_number"); fi
           if [[ -n "$ACTION_SELECTION_SHA" ]]; then args+=(--selection-sha "$ACTION_SELECTION_SHA"); fi
           if [[ -z "$ACTION_SELECTION_SHA" && -n "$action_pr_sha" ]]; then args+=(--selection-sha "$action_pr_sha"); fi
+          if [[ -n "$COMPONENT_PATH" ]]; then
+            args+=(--component-path "$COMPONENT_PATH" --selector-evidence "${{ runner.temp }}/release-selection.json")
+          fi
           archive="$GITHUB_WORKSPACE/.hiroba-cache/helm-$(jq -r .tools.helm.sha256 .hiroba/workflows/pins/stack-testing.json).archive"
           python3 .hiroba/workflows/scripts/reconcile-release-pr.py resolve --repo consumer \
             --output "${{ runner.temp }}/release-binding.json" --repository "${{ github.repository }}" \
@@ -194,6 +230,13 @@ jobs:
         if: always() && steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
         id: verify
         run: python3 .hiroba/workflows/scripts/reconcile-release-pr.py verify --repo consumer --input "${{ runner.temp }}/release-pushed.json" --output "${{ runner.temp }}/release-reconciliation-receipt.json"
+      - name: Upload filtered selector evidence
+        if: always() && steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false && inputs.component-path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-selection-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: "${{ runner.temp }}/release-selection.json"
+          if-no-files-found: error
       - name: Upload non-deployable required-check derivation
         if: always() && steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
         id: derive-evidence

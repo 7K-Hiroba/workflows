@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -277,6 +278,8 @@ class ReleasePleaseContractTests(unittest.TestCase):
         mutate=None,
         branches: list[str] | None = None,
         commits: list[dict] | None = None,
+        path: str | None = None,
+        component: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], dict | None]:
         if mutate:
             mutate(root)
@@ -284,6 +287,10 @@ class ReleasePleaseContractTests(unittest.TestCase):
             scenario = {"branches": branches}
         else:
             scenario = {"root": str(root), "tags": tags or [], "commits": commits if commits is not None else self.commits(root)}
+            if path is not None:
+                scenario["path"] = path
+            if component is not None:
+                scenario["component"] = component
         scenario_path = self.base / f"scenario-{len(list(self.base.glob('scenario-*.json')))}.json"
         scenario_path.write_text(json.dumps(scenario))
         env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
@@ -381,6 +388,41 @@ class ReleasePleaseContractTests(unittest.TestCase):
             "hiroba-nonplugin-smoke-v0.1.0",
             "hiroba-nonplugin-package-v0.1.0",
         })
+
+    def test_monitoring_manifest_path_filters_chart_but_component_does_not(self) -> None:
+        expected_paths = {
+            "charts/monitoring", "packages/monitoring-stack", "packages/observability-pack",
+        }
+
+        def manifest_delta(payload: dict) -> list[str]:
+            change = payload["changes"][".release-please-manifest.json"]
+            before = json.loads(change["originalContent"])
+            after = json.loads(change["content"])
+            return [path for path in before if before[path] != after[path]]
+
+        filtered_root = self.base / "monitoring-filtered-path"
+        make_monitoring(filtered_root)
+        result, filtered = self.run_contract(filtered_root, path="charts/monitoring")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(filtered["version"], "17.6.0")
+        self.assertEqual(set(filtered["candidateCommits"]), {"charts/monitoring"})
+        self.assertEqual(manifest_delta(filtered), ["charts/monitoring"])
+        self.assertEqual(set(filtered["changes"]), {
+            ".release-please-manifest.json", "charts/monitoring/CHANGELOG.md", "charts/monitoring/Chart.yaml",
+        })
+        selected = json.loads(filtered["changes"][".release-please-manifest.json"]["content"])
+        self.assertEqual(selected["charts/monitoring"], "0.1.1")
+        self.assertEqual(selected["packages/monitoring-stack"], "0.2.0")
+        self.assertEqual(selected["packages/observability-pack"], "0.3.0")
+
+        for case, options in (("unfiltered", {}), ("component-only", {"component": "chart-monitoring"})):
+            with self.subTest(case=case):
+                root = self.base / f"monitoring-{case}"
+                make_monitoring(root)
+                result, payload = self.run_contract(root, **options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(set(payload["candidateCommits"]), expected_paths)
+                self.assertEqual(set(manifest_delta(payload)), expected_paths)
 
     def test_componentless_controls_expose_v_and_bare_version(self) -> None:
         root = self.base / "componentless"
@@ -581,6 +623,124 @@ class ReleasePleaseContractTests(unittest.TestCase):
         self.assertEqual(
             release_pr.git(remote, "rev-parse", "refs/heads/" + release_pr.CANONICAL_BRANCH), selection,
         )
+
+    def test_filtered_chart_only_selection_canonical_noop_readback_and_history(self) -> None:
+        root = self.base / "filtered-chart-noop"
+        make_monitoring(root)
+        enable_monitoring_stack(root)
+        for relative, current, selected in (
+            ("packages/monitoring-stack/package.yaml", "0.2.0", "1.3.0"),
+            ("packages/observability-pack/package.yaml", "0.3.0", "0.1.0"),
+        ):
+            path = root / relative
+            path.write_text(path.read_text().replace(f"version: {current}", f"version: {selected}"))
+        sync(root)
+        required_checks.add_monitoring_callers(root, CURRENT_WORKFLOW_SHA)
+        for script in ("build-indexes.py", "render-observability.py"):
+            generated = subprocess.run(
+                [str(PYTHON), str(ROOT / "scripts" / script), "--root", str(root)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
+
+        result, payload = self.run_contract(root, path="charts/monitoring", commits=[
+            {"sha": NEWER, "message": "fix: selected monitoring chart", "files": ["charts/monitoring/CHANGELOG.md"]},
+            {"sha": BOUNDARY, "message": "feat: unselected monitoring stack", "files": ["packages/monitoring-stack/CHANGELOG.md"]},
+            {"sha": OLDER, "message": "fix: unselected observability pack", "files": ["packages/observability-pack/CHANGELOG.md"]},
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(set(payload["changes"]), {
+            ".release-please-manifest.json", "charts/monitoring/CHANGELOG.md", "charts/monitoring/Chart.yaml",
+        })
+
+        release_pr.git(root, "init", "-q", "-b", "main")
+        release_pr.git(root, "config", "user.name", "Reviewer")
+        release_pr.git(root, "config", "user.email", "reviewer@example.com")
+        base = commit_all(root, "chore: reviewed filtered monitoring base")
+        remote = self.base / "filtered-chart-remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True, capture_output=True)
+        release_pr.git(root, "remote", "add", "origin", str(remote))
+        release_pr.git(root, "push", "origin", "main")
+        release_pr.git(root, "checkout", "-q", "-b", release_pr.CANONICAL_BRANCH)
+        materialize_selected_changes(root, payload["changes"])
+        selection = release_pr.commit(root, "chore: release main", api_selection=True)
+        release_pr.git(root, "push", "origin", release_pr.CANONICAL_BRANCH)
+        selected = json.loads((root / ".release-please-manifest.json").read_text())
+        self.assertEqual(selected, {
+            "charts/monitoring": "0.1.1",
+            "packages/monitoring-stack": "1.3.0",
+            "packages/observability-pack": "0.1.0",
+        })
+
+        repository = "7K-Hiroba/monitoring"
+        pr = {
+            "number": 117, "state": "open", "draft": False, "baseRef": "main", "baseSha": base,
+            "headRef": release_pr.CANONICAL_BRANCH, "headSha": selection,
+            "headRepository": repository, "author": release_pr.APP_NAME, "repository": repository,
+        }
+        transport = release_pr.FakeTransport(remote, pr, repository=repository)
+        transport.contexts = set(required_checks.MONITORING)
+        module = release_pr.load_module()
+
+        def revision_bytes(revision: str, path: str) -> bytes:
+            return subprocess.check_output(["git", "-C", str(root), "show", f"{revision}:{path}"])
+
+        selector = {
+            "schema": "inari.release-pr-selector.v1", "repository": repository,
+            "baseSha": base, "workflowSha": CURRENT_WORKFLOW_SHA, "runId": "46500000000", "runAttempt": "1",
+            "componentPath": "charts/monitoring", "cliVersion": "17.6.0",
+            "packageIntegrity": "sha512-ItzkkEBeEbKsCrx7N1QlADrCahoONA4WPlsOinSnXTkqUBIWlHC6+S28VJ9PaHy7ZPSJwSQsRuDjI0/HL5G6hw==",
+            "cliSha256": "sha256:" + "1" * 64,
+            "configSha256": "sha256:" + hashlib.sha256(revision_bytes(base, "release-please-config.json")).hexdigest(),
+            "manifestSha256": "sha256:" + hashlib.sha256(revision_bytes(base, ".release-please-manifest.json")).hexdigest(),
+            "actionPrNumber": 117, "selectionSha": selection,
+            "selectionProof": release_pr.selection_proof(selection),
+            "changedPaths": sorted(payload["changes"]), "selectedVersions": selected,
+        }
+        binding = module.resolve_release_pr(
+            transport, root, repository=repository, expected_base=base, action_pr_number=117,
+            selection_sha=selection, component_path="charts/monitoring", selector=selector,
+            app=release_pr.APP, workflow_sha=CURRENT_WORKFLOW_SHA, run_id="46500000000", run_attempt="1",
+        )
+        source = self.base / "filtered-chart-binding.json"
+        candidate_output = self.base / "filtered-chart-candidate.json"
+        pushed_output = self.base / "filtered-chart-pushed.json"
+        verified_output = self.base / "filtered-chart-verified.json"
+        release_pr.write_json(source, binding)
+        env = os.environ.copy()
+        for name in module.TOKEN_VARIABLES:
+            env[name] = "forbidden-filtered-generation-token"
+        generated = release_pr.run_cli("generate", root, source, candidate_output, env=env)
+        self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
+        candidate = json.loads(candidate_output.read_text())
+        self.assertEqual(candidate["status"], "no-op")
+        self.assertTrue(candidate["current"])
+        self.assertEqual(candidate["headSha"], selection)
+        self.assertEqual(candidate["changedPaths"], [])
+        self.assertEqual(candidate["selector"], selector)
+        self.assertEqual(transport.push_count, 0)
+
+        pushed = module.push_candidate(transport, root, candidate)
+        self.assertEqual(pushed["status"], "no-op")
+        self.assertTrue(pushed["current"])
+        self.assertEqual(transport.push_count, 0)
+        release_pr.write_json(pushed_output, pushed)
+        verified_result = release_pr.run_cli("verify", root, pushed_output, verified_output, env=env)
+        self.assertEqual(verified_result.returncode, 0, verified_result.stdout + verified_result.stderr)
+        verified = json.loads(verified_output.read_text())
+        self.assertEqual(verified["check"], "passed")
+        self.assertEqual(verified["readback"], "passed")
+        self.assertTrue(verified["current"])
+        self.assertEqual(verified["headSha"], selection)
+
+        historical = module.generate_candidate(root, binding)
+        self.assertEqual(historical["status"], "no-op")
+        self.assertTrue(historical["current"])
+        self.assertEqual(historical["headSha"], selection)
+        self.assertEqual(historical["changedPaths"], [])
+        self.assertEqual(transport.push_count, 0)
+        self.assertEqual(transport.commit_proof_calls, [selection])
+        self.assertEqual(release_pr.git(remote, "rev-parse", "refs/heads/" + release_pr.CANONICAL_BRANCH), selection)
 
     def test_monitoring_cli_generate_push_verify_and_historical_noop(self) -> None:
         root = self.base / "monitoring-cli-flow"

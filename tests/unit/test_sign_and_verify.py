@@ -62,6 +62,20 @@ class SignAndVerifyTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def test_workflows_preflight_identity_before_push_and_cosign(self) -> None:
+        for name in ("release-oci.yml", "release-chart.yml", "release-smoke-suite.yml", "release-extension.yml"):
+            text = (ROOT / ".github/workflows" / name).read_text()
+            with self.subTest(workflow=name):
+                for line in text.splitlines():
+                    if "EXPECTED_PUBLISHER:" in line:
+                        self.assertIn("job.workflow_sha", line)
+                        self.assertNotIn("github.ref", line)
+                guard = text.index("check-publisher-identity.py")
+                self.assertLess(guard, text.index("sign-and-attest.sh"))
+                for mutation in ("package-and-publish.sh", "release-chart.sh", "release-backend.sh"):
+                    if mutation in text:
+                        self.assertLess(guard, text.index(mutation))
+
     def test_signs_and_attests_only_after_valid_evidence(self) -> None:
         result = subprocess.run(["bash", str(ROOT / "scripts/sign-and-attest.sh")], env=self.env, text=True, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

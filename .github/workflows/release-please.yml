@@ -6,19 +6,68 @@ on:
       app-id: {type: string, required: true}
       library-mode: {type: boolean, default: false}
       component-path: {type: string, default: ""}
+      budget-started-at: {type: string, default: ""}
     secrets:
       release-private-key: {required: true}
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
+      reconciliation-artifact: {value: "${{ jobs.propose.outputs.reconciliation-artifact }}"}
+      canonical-noop-artifact: {value: "${{ jobs.propose.outputs.canonical-noop-artifact }}"}
+      budget-artifact: {value: "${{ jobs.result.outputs.budget-artifact }}"}
 permissions: {contents: read}
 concurrency:
   group: hiroba-release-please-${{ github.repository }}
   cancel-in-progress: false
 jobs:
+  budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {contents: read}
+    outputs: {deadline: "${{ steps.budget.outputs.deadline }}"}
+    steps:
+      - id: clock
+        env: {PARENT_STARTED_AT: "${{ inputs.budget-started-at }}"}
+        run: |
+          started_at="$PARENT_STARTED_AT"
+          if [[ -z "$started_at" ]]; then started_at=$(date +%s); fi
+          [[ "$started_at" =~ ^[0-9]+$ ]] || exit 2
+          echo "started-at=$started_at" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - id: budget
+        run: |
+          result=$(python3 .hiroba/workflows/scripts/release-budget.py init --state budget/state.json \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" --source-sha "${{ github.sha }}" \
+            --workflow-sha "${{ job.workflow_sha }}" --started-at "${{ steps.clock.outputs.started-at }}" --stages select,result)
+          echo "deadline=$(jq -r .deadlineEpoch <<< "$result")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: {name: "release-selection-budget-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap", path: budget/state.json, if-no-files-found: error}
+  watchdog:
+    needs: [budget]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {contents: read, actions: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-selection-budget-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap", path: budget}
+      - id: watch
+        continue-on-error: true
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: python3 .hiroba/workflows/scripts/release-budget.py watch --state budget/state.json --repository "${{ github.repository }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" --required-job propose --ignored-job watchdog --ignored-job result --output budget/terminal.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with: {name: "release-selection-budget-${{ github.run_id }}-${{ github.run_attempt }}-terminal", path: budget/terminal.json, if-no-files-found: error}
+      - run: '[[ "${{ steps.watch.outcome }}" == success ]]'
   propose:
+    needs: [budget]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions: {contents: write, pull-requests: write}
+    outputs:
+      reconciliation-artifact: "release-reconciliation-receipt-${{ github.run_id }}-${{ github.run_attempt }}"
+      canonical-noop-artifact: "release-canonical-noop-${{ github.run_id }}-${{ github.run_attempt }}"
     steps:
       - id: app
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
@@ -47,6 +96,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with: {python-version: "3.11"}
       - run: pip install --requirement .hiroba/workflows/requirements-dev.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-selection-budget-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap", path: budget}
+      - id: budget-begin
+        run: python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" --source-sha "${{ github.sha }}" --workflow-sha "${{ job.workflow_sha }}" --stage select --reservation-seconds 180
       - name: Skip release merges
         id: gate
         env:
@@ -93,6 +146,7 @@ jobs:
           SYNC_BRANCH: "${{ steps.sync.outputs.branch }}"
         run: |
           set -euo pipefail
+          guard=(python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 30 --)
           helper="${{ runner.temp }}/hiroba-sync-askpass-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.sh"
           trap 'rm -f "$helper"' EXIT
           cat > "$helper" <<'ASKPASS'
@@ -101,10 +155,10 @@ jobs:
           ASKPASS
           chmod 0700 "$helper"
           export GIT_ASKPASS="$helper" GIT_TERMINAL_PROMPT=0
-          git -C consumer push origin "HEAD:refs/heads/$SYNC_BRANCH"
+          "${guard[@]}" git -C consumer push origin "HEAD:refs/heads/$SYNC_BRANCH"
           existing=$(gh pr list --state open --head "$SYNC_BRANCH" --json number --jq '.[0].number')
           if [[ -z "$existing" ]]; then
-            gh pr create --base main --head "$SYNC_BRANCH" --title "chore: sync release-please components" --body "Generated from the declarative Hiroba component layout. Merge after CI; release-please will run on the next main push."
+            "${guard[@]}" gh pr create --base main --head "$SYNC_BRANCH" --title "chore: sync release-please components" --body "Generated from the declarative Hiroba component layout. Merge after CI; release-please will run on the next main push."
           fi
           if git -C consumer config --get-regexp 'credential|http\..*extraheader' >/dev/null; then
             echo "persisted checkout credentials are forbidden" >&2
@@ -130,7 +184,8 @@ jobs:
         run: |
           set -euo pipefail
           archive="$GITHUB_WORKSPACE/.hiroba-cache/helm-$(jq -r .tools.helm.sha256 .hiroba/workflows/pins/stack-testing.json).archive"
-          python3 .hiroba/workflows/scripts/reconcile-release-outputs.py --root consumer --check \
+          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 60 -- \
+            python3 .hiroba/workflows/scripts/reconcile-release-outputs.py --root consumer --check \
             --workflow-sha "${{ job.workflow_sha }}" --helm "${{ runner.temp }}/hiroba-bin/helm" --helm-archive "$archive"
       - name: Derive exact relevant required checks without credentials
         if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
@@ -139,6 +194,9 @@ jobs:
           python3 .hiroba/workflows/scripts/derive-required-checks.py --root consumer \
             --producer-root .hiroba/workflows --expected-workflow-sha "${{ job.workflow_sha }}" \
             --output "${{ runner.temp }}/required-checks.json"
+      - name: Reserve remaining budget for the selection action
+        if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.component-path == ''
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 30 -- true
       - name: Open or update aggregated Release PR
         if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.component-path == ''
         id: select
@@ -155,7 +213,7 @@ jobs:
         with: {node-version: "24.11.1"}
       - name: Install official release-please with lockfile integrity and scripts disabled
         if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false && inputs.component-path != ''
-        run: npm ci --prefix .hiroba/workflows/tests/release-please-contract --ignore-scripts --no-audit --no-fund
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 60 -- npm ci --prefix .hiroba/workflows/tests/release-please-contract --ignore-scripts --no-audit --no-fund
       - name: Open or update one path-filtered Release PR
         if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false && inputs.component-path != ''
         id: select-filtered
@@ -165,7 +223,8 @@ jobs:
           COMPONENT_PATH: "${{ inputs.component-path }}"
         run: |
           set -euo pipefail
-          python3 .hiroba/workflows/scripts/reconcile-release-pr.py select --repo consumer \
+          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 60 -- \
+            python3 .hiroba/workflows/scripts/reconcile-release-pr.py select --repo consumer \
             --output "${{ runner.temp }}/release-selection.json" --repository "${{ github.repository }}" \
             --expected-base "${{ github.sha }}" --component-path "$COMPONENT_PATH" \
             --workflow-sha "${{ job.workflow_sha }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
@@ -207,7 +266,8 @@ jobs:
             args+=(--component-path "$COMPONENT_PATH" --selector-evidence "${{ runner.temp }}/release-selection.json")
           fi
           archive="$GITHUB_WORKSPACE/.hiroba-cache/helm-$(jq -r .tools.helm.sha256 .hiroba/workflows/pins/stack-testing.json).archive"
-          python3 .hiroba/workflows/scripts/reconcile-release-pr.py resolve --repo consumer \
+          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 60 -- \
+            python3 .hiroba/workflows/scripts/reconcile-release-pr.py resolve --repo consumer \
             --output "${{ runner.temp }}/release-binding.json" --repository "${{ github.repository }}" \
             --expected-base "${{ github.sha }}" --workflow-sha "${{ job.workflow_sha }}" \
             --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
@@ -218,18 +278,26 @@ jobs:
       - name: Generate and validate the exact merge without credentials
         if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
         id: generate
-        run: python3 .hiroba/workflows/scripts/reconcile-release-pr.py generate --repo consumer --input "${{ runner.temp }}/release-binding.json" --output "${{ runner.temp }}/release-candidate.json"
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 60 -- python3 .hiroba/workflows/scripts/reconcile-release-pr.py generate --repo consumer --input "${{ runner.temp }}/release-binding.json" --output "${{ runner.temp }}/release-candidate.json"
       - name: Push once with the exact selected-head lease
         if: steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
         id: push
         env:
           GH_TOKEN: "${{ steps.app.outputs.token }}"
           HIROBA_APP_TOKEN: "${{ steps.app.outputs.token }}"
-        run: python3 .hiroba/workflows/scripts/reconcile-release-pr.py push --repo consumer --input "${{ runner.temp }}/release-candidate.json" --output "${{ runner.temp }}/release-pushed.json"
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 30 -- python3 .hiroba/workflows/scripts/reconcile-release-pr.py push --repo consumer --input "${{ runner.temp }}/release-candidate.json" --output "${{ runner.temp }}/release-pushed.json"
       - name: Verify final readback without credentials
         if: always() && steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false
         id: verify
-        run: python3 .hiroba/workflows/scripts/reconcile-release-pr.py verify --repo consumer --input "${{ runner.temp }}/release-pushed.json" --output "${{ runner.temp }}/release-reconciliation-receipt.json"
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 30 -- python3 .hiroba/workflows/scripts/reconcile-release-pr.py verify --repo consumer --input "${{ runner.temp }}/release-pushed.json" --output "${{ runner.temp }}/release-reconciliation-receipt.json"
+      - name: Prove canonical no-op without a second push
+        if: always() && steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false && steps.verify.outcome == 'success'
+        id: noop
+        run: |
+          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 30 -- \
+            python3 .hiroba/workflows/scripts/reconcile-release-pr.py verify --repo consumer --input "${{ runner.temp }}/release-pushed.json" --output "${{ runner.temp }}/release-canonical-noop.json"
+          cmp "${{ runner.temp }}/release-reconciliation-receipt.json" "${{ runner.temp }}/release-canonical-noop.json"
+          jq -e '.current == true and .check == "passed" and .readback == "passed" and (.status == "reconciled" or .status == "no-op")' "${{ runner.temp }}/release-canonical-noop.json" >/dev/null
       - name: Upload filtered selector evidence
         if: always() && steps.gate.outputs.skip != 'true' && steps.sync.outputs.changed != 'true' && inputs.library-mode == false && inputs.component-path != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -252,14 +320,62 @@ jobs:
           name: release-reconciliation-receipt-${{ github.run_id }}-${{ github.run_attempt }}
           path: "${{ runner.temp }}/release-reconciliation-receipt.json"
           if-no-files-found: warn
+      - name: Upload canonical no-op receipt
+        if: always() && steps.noop.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-canonical-noop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: "${{ runner.temp }}/release-canonical-noop.json"
+          if-no-files-found: error
+      - id: budget-finish
+        if: always()
+        env:
+          SKIP: "${{ steps.gate.outputs.skip }}"
+          SYNC_CHANGED: "${{ steps.sync.outputs.changed }}"
+          SYNC_PUSH: "${{ steps.sync-push.outcome }}"
+          NOOP: "${{ steps.noop.outcome }}"
+          LIBRARY: "${{ inputs.library-mode }}"
+          SELECT: "${{ steps.select.outcome }}"
+        run: |
+          status=failed
+          if [[ "$SKIP" == true || "$SYNC_CHANGED" == true && "$SYNC_PUSH" == success || "$NOOP" == success || "$LIBRARY" == true && "$SELECT" == success ]]; then status=passed; fi
+          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage select --status "$status" --output budget/select.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with: {name: "release-selection-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-select", path: budget, if-no-files-found: error}
   result:
     if: always()
-    needs: [propose]
+    needs: [budget, watchdog, propose]
     runs-on: ubuntu-latest
-    outputs: {status: "${{ steps.result.outputs.status }}"}
+    timeout-minutes: 2
+    outputs:
+      status: "${{ steps.result.outputs.status }}"
+      budget-artifact: "release-selection-budget-${{ github.run_id }}-${{ github.run_attempt }}-terminal"
     steps:
-      - id: result
-        env: {RESULT: "${{ needs.propose.result }}"}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-selection-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-select", path: budget}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {name: "release-selection-budget-${{ github.run_id }}-${{ github.run_attempt }}-terminal", path: terminal}
+      - id: budget-begin
+        if: always()
+        run: python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" --source-sha "${{ github.sha }}" --workflow-sha "${{ job.workflow_sha }}" --stage result --reservation-seconds 60
+      - id: budget-finish
+        if: always()
+        env: {RESULT: "${{ needs.propose.result }}", WATCHDOG: "${{ needs.watchdog.result }}"}
         run: |
-          echo "status=$RESULT" >> "$GITHUB_OUTPUT"
-          [[ "$RESULT" == success ]] || exit 1
+          status=failed
+          [[ "$RESULT" != success || "$WATCHDOG" != success ]] || status=passed
+          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage result --status "$status" --output budget/result.json
+      - id: validate
+        if: always()
+        run: python3 .hiroba/workflows/scripts/release-budget.py validate --ledger-dir budget --terminal terminal/terminal.json --expected-stage select --expected-stage result
+      - id: result
+        if: always()
+        env: {RESULT: "${{ needs.propose.result }}", WATCHDOG: "${{ needs.watchdog.result }}", VALIDATE: "${{ steps.validate.outcome }}", BEGIN: "${{ steps.budget-begin.outcome }}", FINISH: "${{ steps.budget-finish.outcome }}"}
+        run: |
+          status=success
+          [[ "$RESULT" == success && "$WATCHDOG" == success && "$VALIDATE" == success && "$BEGIN" == success && "$FINISH" == success ]] || status=failure
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          [[ "$status" == success ]] || exit 1

@@ -279,6 +279,12 @@ fi
             "STANDALONE": str(standalone).lower(),
             "CHART_LIFECYCLE_LANE": "chart-lifecycle-example" if chart_lifecycle else "",
         }
+        if not standalone:
+            evidence = self.root / "evidence"
+            evidence.mkdir(exist_ok=True)
+            (evidence / "chart.json").write_text(json.dumps({
+                "schema": "inari.lane-result.v1", "lane": "chart", "status": "passed", "sourceSha": "a" * 40,
+            }))
         return subprocess.run(["bash", "-c", script], cwd=self.root, env=env, text=True, capture_output=True, check=False)
 
     def test_nonstandalone_chart_publish_uses_aggregated_stack_artifact(self) -> None:

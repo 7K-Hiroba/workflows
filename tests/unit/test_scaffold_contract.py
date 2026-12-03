@@ -89,11 +89,16 @@ class ScaffoldContractTests(unittest.TestCase):
             self.assertIn(mount, deployment)
         self.assertIn("emptyDir", deployment)
 
-    def test_full_matrix_fixture_hosted_lanes_are_wired(self) -> None:
+    def test_scaffold_ci_keeps_only_the_representative_contract(self) -> None:
         workflow = yaml.safe_load((ROOT / ".github/workflows/scaffold-ci.yml").read_text())
         roots = {job.get("with", {}).get("root") for job in workflow["jobs"].values()}
+        self.assertIn("scaffold", roots)
         for name in ("chartless-observability", "non-plugin-runtime", "chartless-runtime", "artifact-bound-runtime"):
-            self.assertIn(f"tests/fixtures/{name}", roots)
+            self.assertNotIn(f"tests/fixtures/{name}", roots)
+        self.assertEqual(
+            workflow["jobs"]["result"]["needs"],
+            ["validate", "packages", "go", "ui", "chart", "observability", "compat", "runtime", "stack"],
+        )
 
     def test_caller_templates_are_pin_safe(self) -> None:
         result = self.run_script("check-workflow-pins.py")

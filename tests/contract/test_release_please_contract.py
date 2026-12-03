@@ -122,39 +122,39 @@ def make_argocd(root: Path) -> None:
     sync(root)
 
 
-def make_monitoring(root: Path) -> None:
-    """Synthetic producer contract data; these are not real Monitoring versions."""
+def make_contract_app(root: Path) -> None:
+    """Synthetic producer contract data, not real consumer versions."""
     make_valid_repo(root)
-    (root / "packages/app").rename(root / "packages/monitoring-stack")
+    (root / "packages/app").rename(root / "packages/contract-app-stack")
     shutil.rmtree(root / "packages/admission-example")
     shutil.rmtree(root / "templates")
-    (root / "charts/workflows-scaffold").rename(root / "charts/monitoring")
+    (root / "charts/workflows-scaffold").rename(root / "charts/contract-app")
     config_path = root / ".hiroba.yaml"
     config = load_yaml(config_path)
-    config["app"] = "monitoring"
+    config["app"] = "contract-app"
     config["components"].pop("extension")
     config["components"].pop("ui")
     config["releaseComponents"] = {
-        "charts/monitoring": "chart-monitoring",
-        "packages/monitoring-stack": "package-monitoring-stack",
+        "charts/contract-app": "chart-contract-app",
+        "packages/contract-app-stack": "package-contract-app-stack",
         "packages/observability-pack": "package-observability-pack",
     }
     save_yaml(config_path, config)
     observability_path = root / "observability/observability.yaml"
     observability = load_yaml(observability_path)
-    observability["app"] = "monitoring"
-    observability["folder"] = "monitoring"
-    observability["dashboards"][0]["uid"] = "monitoring-overview"
+    observability["app"] = "contract-app"
+    observability["folder"] = "contract-app"
+    observability["dashboards"][0]["uid"] = "contract-app-overview"
     save_yaml(observability_path, observability)
     dashboard_path = root / "observability/dashboards/overview.json"
     dashboard = json.loads(dashboard_path.read_text())
-    dashboard["uid"] = "monitoring-overview"
+    dashboard["uid"] = "contract-app-overview"
     dashboard_path.write_text(json.dumps(dashboard))
-    update_smoke(root, "charts/monitoring")
-    chart = load_yaml(root / "charts/monitoring/Chart.yaml")
-    chart["name"] = "monitoring"
-    save_yaml(root / "charts/monitoring/Chart.yaml", chart)
-    for relative, version in (("packages/monitoring-stack/package.yaml", "0.2.0"), ("packages/observability-pack/package.yaml", "0.3.0")):
+    update_smoke(root, "charts/contract-app")
+    chart = load_yaml(root / "charts/contract-app/Chart.yaml")
+    chart["name"] = "contract-app"
+    save_yaml(root / "charts/contract-app/Chart.yaml", chart)
+    for relative, version in (("packages/contract-app-stack/package.yaml", "0.2.0"), ("packages/observability-pack/package.yaml", "0.3.0")):
         path = root / relative
         path.write_text(path.read_text().replace("version: 0.1.0", f"version: {version}"))
     sync(root)
@@ -227,7 +227,7 @@ def commit_all(root: Path, message: str) -> str:
     return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
 
 
-def enable_monitoring_stack(root: Path) -> None:
+def enable_contract_app_stack(root: Path) -> None:
     config_path = root / ".hiroba.yaml"
     config = load_yaml(config_path)
     config["archetype"] = "stack"
@@ -235,7 +235,7 @@ def enable_monitoring_stack(root: Path) -> None:
     save_yaml(config_path, config)
     suite = {
         "schema": "inari.stack-test.v1", "setupProfiles": ["kro"],
-        "covers": ["charts/monitoring", "packages/observability-pack"],
+        "covers": ["charts/contract-app", "packages/observability-pack"],
         "install": {"script": "install.sh", "timeout": "5m"},
         "upgrade": {"script": "upgrade.sh", "timeout": "5m"}, "diagnostics": "diagnostics.sh",
     }
@@ -373,13 +373,13 @@ class ReleasePleaseContractTests(unittest.TestCase):
         _, payload = self.run_contract(root, tags=tags)
         self.validate_history(payload, ARGOCD_TAGS)
 
-    def test_monitoring_and_real_nonplugin_exact_tags(self) -> None:
-        monitoring = self.base / "monitoring"
-        make_monitoring(monitoring)
-        _, payload = self.run_contract(monitoring)
+    def test_contract_app_and_real_nonplugin_exact_tags(self) -> None:
+        contract_app = self.base / "contract-app"
+        make_contract_app(contract_app)
+        _, payload = self.run_contract(contract_app)
         self.validate_tags(payload, {
-            "chart-monitoring-v0.1.0",
-            "package-monitoring-stack-v0.2.0",
+            "chart-contract-app-v0.1.0",
+            "package-contract-app-stack-v0.2.0",
             "package-observability-pack-v0.3.0",
         })
         nonplugin = ROOT / "tests/fixtures/non-plugin-runtime"
@@ -389,9 +389,9 @@ class ReleasePleaseContractTests(unittest.TestCase):
             "hiroba-nonplugin-package-v0.1.0",
         })
 
-    def test_monitoring_manifest_path_filters_chart_but_component_does_not(self) -> None:
+    def test_contract_app_manifest_path_filters_chart_but_component_does_not(self) -> None:
         expected_paths = {
-            "charts/monitoring", "packages/monitoring-stack", "packages/observability-pack",
+            "charts/contract-app", "packages/contract-app-stack", "packages/observability-pack",
         }
 
         def manifest_delta(payload: dict) -> list[str]:
@@ -400,25 +400,25 @@ class ReleasePleaseContractTests(unittest.TestCase):
             after = json.loads(change["content"])
             return [path for path in before if before[path] != after[path]]
 
-        filtered_root = self.base / "monitoring-filtered-path"
-        make_monitoring(filtered_root)
-        result, filtered = self.run_contract(filtered_root, path="charts/monitoring")
+        filtered_root = self.base / "contract-app-filtered-path"
+        make_contract_app(filtered_root)
+        result, filtered = self.run_contract(filtered_root, path="charts/contract-app")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(filtered["version"], "17.6.0")
-        self.assertEqual(set(filtered["candidateCommits"]), {"charts/monitoring"})
-        self.assertEqual(manifest_delta(filtered), ["charts/monitoring"])
+        self.assertEqual(set(filtered["candidateCommits"]), {"charts/contract-app"})
+        self.assertEqual(manifest_delta(filtered), ["charts/contract-app"])
         self.assertEqual(set(filtered["changes"]), {
-            ".release-please-manifest.json", "charts/monitoring/CHANGELOG.md", "charts/monitoring/Chart.yaml",
+            ".release-please-manifest.json", "charts/contract-app/CHANGELOG.md", "charts/contract-app/Chart.yaml",
         })
         selected = json.loads(filtered["changes"][".release-please-manifest.json"]["content"])
-        self.assertEqual(selected["charts/monitoring"], "0.1.1")
-        self.assertEqual(selected["packages/monitoring-stack"], "0.2.0")
+        self.assertEqual(selected["charts/contract-app"], "0.1.1")
+        self.assertEqual(selected["packages/contract-app-stack"], "0.2.0")
         self.assertEqual(selected["packages/observability-pack"], "0.3.0")
 
-        for case, options in (("unfiltered", {}), ("component-only", {"component": "chart-monitoring"})):
+        for case, options in (("unfiltered", {}), ("component-only", {"component": "chart-contract-app"})):
             with self.subTest(case=case):
-                root = self.base / f"monitoring-{case}"
-                make_monitoring(root)
+                root = self.base / f"contract-app-{case}"
+                make_contract_app(root)
                 result, payload = self.run_contract(root, **options)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(set(payload["candidateCommits"]), expected_paths)
@@ -626,16 +626,16 @@ class ReleasePleaseContractTests(unittest.TestCase):
 
     def test_filtered_chart_only_selection_canonical_noop_readback_and_history(self) -> None:
         root = self.base / "filtered-chart-noop"
-        make_monitoring(root)
-        enable_monitoring_stack(root)
+        make_contract_app(root)
+        enable_contract_app_stack(root)
         for relative, current, selected in (
-            ("packages/monitoring-stack/package.yaml", "0.2.0", "1.3.0"),
+            ("packages/contract-app-stack/package.yaml", "0.2.0", "1.3.0"),
             ("packages/observability-pack/package.yaml", "0.3.0", "0.1.0"),
         ):
             path = root / relative
             path.write_text(path.read_text().replace(f"version: {current}", f"version: {selected}"))
         sync(root)
-        required_checks.add_monitoring_callers(root, CURRENT_WORKFLOW_SHA)
+        required_checks.add_contract_app_callers(root, CURRENT_WORKFLOW_SHA)
         for script in ("build-indexes.py", "render-observability.py"):
             generated = subprocess.run(
                 [str(PYTHON), str(ROOT / "scripts" / script), "--root", str(root)],
@@ -643,20 +643,20 @@ class ReleasePleaseContractTests(unittest.TestCase):
             )
             self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
 
-        result, payload = self.run_contract(root, path="charts/monitoring", commits=[
-            {"sha": NEWER, "message": "fix: selected monitoring chart", "files": ["charts/monitoring/CHANGELOG.md"]},
-            {"sha": BOUNDARY, "message": "feat: unselected monitoring stack", "files": ["packages/monitoring-stack/CHANGELOG.md"]},
+        result, payload = self.run_contract(root, path="charts/contract-app", commits=[
+            {"sha": NEWER, "message": "fix: selected contract-app chart", "files": ["charts/contract-app/CHANGELOG.md"]},
+            {"sha": BOUNDARY, "message": "feat: unselected contract-app stack", "files": ["packages/contract-app-stack/CHANGELOG.md"]},
             {"sha": OLDER, "message": "fix: unselected observability pack", "files": ["packages/observability-pack/CHANGELOG.md"]},
         ])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(set(payload["changes"]), {
-            ".release-please-manifest.json", "charts/monitoring/CHANGELOG.md", "charts/monitoring/Chart.yaml",
+            ".release-please-manifest.json", "charts/contract-app/CHANGELOG.md", "charts/contract-app/Chart.yaml",
         })
 
         release_pr.git(root, "init", "-q", "-b", "main")
         release_pr.git(root, "config", "user.name", "Reviewer")
         release_pr.git(root, "config", "user.email", "reviewer@example.com")
-        base = commit_all(root, "chore: reviewed filtered monitoring base")
+        base = commit_all(root, "chore: reviewed filtered contract-app base")
         remote = self.base / "filtered-chart-remote.git"
         subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True, capture_output=True)
         release_pr.git(root, "remote", "add", "origin", str(remote))
@@ -667,12 +667,12 @@ class ReleasePleaseContractTests(unittest.TestCase):
         release_pr.git(root, "push", "origin", release_pr.CANONICAL_BRANCH)
         selected = json.loads((root / ".release-please-manifest.json").read_text())
         self.assertEqual(selected, {
-            "charts/monitoring": "0.1.1",
-            "packages/monitoring-stack": "1.3.0",
+            "charts/contract-app": "0.1.1",
+            "packages/contract-app-stack": "1.3.0",
             "packages/observability-pack": "0.1.0",
         })
 
-        repository = "7K-Hiroba/monitoring"
+        repository = "7K-Hiroba/workflows-contract-consumer"
         pr = {
             "number": 117, "state": "open", "draft": False, "baseRef": "main", "baseSha": base,
             "headRef": release_pr.CANONICAL_BRANCH, "headSha": selection,
@@ -688,7 +688,7 @@ class ReleasePleaseContractTests(unittest.TestCase):
         selector = {
             "schema": "inari.release-pr-selector.v1", "repository": repository,
             "baseSha": base, "workflowSha": CURRENT_WORKFLOW_SHA, "runId": "46500000000", "runAttempt": "1",
-            "componentPath": "charts/monitoring", "cliVersion": "17.6.0",
+            "componentPath": "charts/contract-app", "cliVersion": "17.6.0",
             "packageIntegrity": "sha512-ItzkkEBeEbKsCrx7N1QlADrCahoONA4WPlsOinSnXTkqUBIWlHC6+S28VJ9PaHy7ZPSJwSQsRuDjI0/HL5G6hw==",
             "cliSha256": "sha256:" + "1" * 64,
             "configSha256": "sha256:" + hashlib.sha256(revision_bytes(base, "release-please-config.json")).hexdigest(),
@@ -699,7 +699,7 @@ class ReleasePleaseContractTests(unittest.TestCase):
         }
         binding = module.resolve_release_pr(
             transport, root, repository=repository, expected_base=base, action_pr_number=117,
-            selection_sha=selection, component_path="charts/monitoring", selector=selector,
+            selection_sha=selection, component_path="charts/contract-app", selector=selector,
             app=release_pr.APP, workflow_sha=CURRENT_WORKFLOW_SHA, run_id="46500000000", run_attempt="1",
         )
         source = self.base / "filtered-chart-binding.json"
@@ -742,18 +742,18 @@ class ReleasePleaseContractTests(unittest.TestCase):
         self.assertEqual(transport.commit_proof_calls, [selection])
         self.assertEqual(release_pr.git(remote, "rev-parse", "refs/heads/" + release_pr.CANONICAL_BRANCH), selection)
 
-    def test_monitoring_cli_generate_push_verify_and_historical_noop(self) -> None:
-        root = self.base / "monitoring-cli-flow"
-        make_monitoring(root)
-        enable_monitoring_stack(root)
+    def test_contract_app_cli_generate_push_verify_and_historical_noop(self) -> None:
+        root = self.base / "contract-app-cli-flow"
+        make_contract_app(root)
+        enable_contract_app_stack(root)
         for relative, current, selected in (
-            ("packages/monitoring-stack/package.yaml", "0.2.0", "1.3.0"),
+            ("packages/contract-app-stack/package.yaml", "0.2.0", "1.3.0"),
             ("packages/observability-pack/package.yaml", "0.3.0", "0.1.0"),
         ):
             path = root / relative
             path.write_text(path.read_text().replace(f"version: {current}", f"version: {selected}"))
         sync(root)
-        required_checks.add_monitoring_callers(root, CURRENT_WORKFLOW_SHA)
+        required_checks.add_contract_app_callers(root, CURRENT_WORKFLOW_SHA)
         for script in ("build-indexes.py", "render-observability.py"):
             generated = subprocess.run(
                 [str(PYTHON), str(ROOT / "scripts" / script), "--root", str(root)],
@@ -762,10 +762,10 @@ class ReleasePleaseContractTests(unittest.TestCase):
             self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
 
         result, payload = self.run_contract(root, commits=[
-            {"sha": NEWER, "message": "fix: selected monitoring chart", "files": ["charts/monitoring/CHANGELOG.md"]},
+            {"sha": NEWER, "message": "fix: selected contract-app chart", "files": ["charts/contract-app/CHANGELOG.md"]},
             {
-                "sha": BOUNDARY, "message": "feat: selected monitoring stack",
-                "files": ["packages/monitoring-stack/CHANGELOG.md"],
+                "sha": BOUNDARY, "message": "feat: selected contract-app stack",
+                "files": ["packages/contract-app-stack/CHANGELOG.md"],
             },
             {
                 "sha": OLDER, "message": "fix: selected observability pack",
@@ -779,8 +779,8 @@ class ReleasePleaseContractTests(unittest.TestCase):
         release_pr.git(root, "init", "-q", "-b", "main")
         release_pr.git(root, "config", "user.name", "Reviewer")
         release_pr.git(root, "config", "user.email", "reviewer@example.com")
-        base = commit_all(root, "chore: reviewed monitoring base")
-        remote = self.base / "monitoring-cli-remote.git"
+        base = commit_all(root, "chore: reviewed contract-app base")
+        remote = self.base / "contract-app-cli-remote.git"
         subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True, capture_output=True)
         release_pr.git(root, "remote", "add", "origin", str(remote))
         release_pr.git(root, "push", "origin", "main")
@@ -790,12 +790,12 @@ class ReleasePleaseContractTests(unittest.TestCase):
         release_pr.git(root, "push", "origin", release_pr.CANONICAL_BRANCH)
         selected = json.loads((root / ".release-please-manifest.json").read_text())
         self.assertEqual(selected, {
-            "charts/monitoring": "0.1.1",
-            "packages/monitoring-stack": "1.4.0",
+            "charts/contract-app": "0.1.1",
+            "packages/contract-app-stack": "1.4.0",
             "packages/observability-pack": "0.1.1",
         })
 
-        repository = "7K-Hiroba/monitoring"
+        repository = "7K-Hiroba/workflows-contract-consumer"
         pr = {
             "number": 17, "state": "open", "draft": False, "baseRef": "main", "baseSha": base,
             "headRef": release_pr.CANONICAL_BRANCH, "headSha": selection,
@@ -834,12 +834,12 @@ class ReleasePleaseContractTests(unittest.TestCase):
             },
         )
 
-        source = self.base / "monitoring-binding.json"
-        candidate_output = self.base / "monitoring-candidate.json"
+        source = self.base / "contract-app-binding.json"
+        candidate_output = self.base / "contract-app-candidate.json"
         release_pr.write_json(source, binding)
         env = os.environ.copy()
         for name in module.TOKEN_VARIABLES:
-            env[name] = "forbidden-monitoring-generation-token"
+            env[name] = "forbidden-contract-app-generation-token"
         generated = release_pr.run_cli("generate", root, source, candidate_output, env=env)
         self.assertTrue(candidate_output.is_file(), generated.stdout + generated.stderr)
         candidate = json.loads(candidate_output.read_text(encoding="utf-8"))
@@ -860,13 +860,13 @@ class ReleasePleaseContractTests(unittest.TestCase):
         # The workflow uses set -e: this CLI status is the gate that must reach the real push.
         self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
 
-        pushed_output = self.base / "monitoring-pushed.json"
-        verified_output = self.base / "monitoring-verified.json"
-        historical_source = self.base / "monitoring-historical-binding.json"
-        historical_output = self.base / "monitoring-historical-noop.json"
+        pushed_output = self.base / "contract-app-pushed.json"
+        verified_output = self.base / "contract-app-verified.json"
+        historical_source = self.base / "contract-app-historical-binding.json"
+        historical_output = self.base / "contract-app-historical-noop.json"
         previous = {name: os.environ.get(name) for name in module.TOKEN_VARIABLES}
-        os.environ["GH_TOKEN"] = "local-monitoring-app-token"
-        os.environ["HIROBA_APP_TOKEN"] = "local-monitoring-app-token"
+        os.environ["GH_TOKEN"] = "local-contract-app-token"
+        os.environ["HIROBA_APP_TOKEN"] = "local-contract-app-token"
         transport.pr_readbacks = [{"headSha": selection}]
         transport.remote_readbacks = {release_pr.CANONICAL_BRANCH: [selection]}
         clock = release_pr.FakeClock()
@@ -1012,18 +1012,18 @@ class ReleasePleaseContractTests(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         self.assertEqual(source_state(), after)
 
-    def test_monitoring_one_selected_delta_keeps_full_first_stack_publish_set(self) -> None:
-        root = self.base / "monitoring-one-selection"
-        make_monitoring(root)
-        enable_monitoring_stack(root)
+    def test_contract_app_one_selected_delta_keeps_full_first_stack_publish_set(self) -> None:
+        root = self.base / "contract-app-one-selection"
+        make_contract_app(root)
+        enable_contract_app_stack(root)
         sync(root)
         tags = [
-            "chart-monitoring-v0.1.0", "package-monitoring-stack-v0.2.0", "package-observability-pack-v0.3.0",
+            "chart-contract-app-v0.1.0", "package-contract-app-stack-v0.2.0", "package-observability-pack-v0.3.0",
         ]
         commits = [
-            {"sha": NEWER, "message": "fix: chart only", "files": ["charts/monitoring/Chart.yaml"]},
+            {"sha": NEWER, "message": "fix: chart only", "files": ["charts/contract-app/Chart.yaml"]},
             {"sha": BOUNDARY, "message": "fix: tagged boundary", "files": [
-                "charts/monitoring/Chart.yaml", "packages/monitoring-stack/package.yaml", "packages/observability-pack/package.yaml",
+                "charts/contract-app/Chart.yaml", "packages/contract-app-stack/package.yaml", "packages/observability-pack/package.yaml",
             ]},
         ]
         result, payload = self.run_contract(
@@ -1034,7 +1034,7 @@ class ReleasePleaseContractTests(unittest.TestCase):
         materialize_selected_changes(root, payload["changes"])
         after_manifest = json.loads((root / ".release-please-manifest.json").read_text())
         changed = [path for path in before_manifest if before_manifest[path] != after_manifest[path]]
-        self.assertEqual(changed, ["charts/monitoring"])
+        self.assertEqual(changed, ["charts/contract-app"])
         reconciled = run_inventory(root, NEWER)
         self.assertEqual(reconciled.returncode, 0, reconciled.stdout + reconciled.stderr)
         self.assertEqual(json.loads(reconciled.stdout)["selectedVersions"], after_manifest)

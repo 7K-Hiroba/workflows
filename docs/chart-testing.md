@@ -101,7 +101,7 @@ functionalE2E: false
 deployedReadiness: not-tested
 ```
 
-Coordinated releases download the actual per-chart artifacts. Standalone chart release/repair derives the requirement from selected tagged source and downloads the same artifact. Missing, failed, reordered, incomplete, duplicate, wrong-source, wrong-producer, same-content, or tampered evidence fails predicate construction and independent verification. Existing install-only releases retain their existing `chart` lane with no new requirement.
+Coordinated releases download the actual per-chart artifacts and do not invoke a second coordinated chart test. Standalone chart release/repair derives the requirement from selected tagged source, runs its conditional lane, and downloads the same artifact. Missing, failed, reordered, incomplete, duplicate, wrong-source, wrong-producer, same-content, or tampered evidence fails predicate construction and independent verification. Existing install-only releases retain their existing `chart` lane with no new requirement. All lifecycle execution is subject to the job backstop and the run's remaining active-execution deadline.
 
 ## Verification and limits
 

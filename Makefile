@@ -3,7 +3,7 @@ ACTIONLINT ?= $(shell go env GOPATH)/bin/actionlint
 SHA ?=
 OUT ?= /tmp/hiroba-scaffold
 
-.PHONY: setup lint unit test-negative test-chart-package test-reconciliation test-required-checks test-release-please test-scaffold test-stack-contract test-chart-contract render-scaffold verify-evidence
+.PHONY: setup lint unit test-release-budget test-publisher-identity test-external-contract test-negative test-chart-package test-reconciliation test-required-checks test-release-please test-scaffold test-stack-contract test-chart-contract render-scaffold verify-evidence
 setup:
 	python3 -m venv .venv
 	.venv/bin/pip install --disable-pip-version-check -r requirements-dev.txt
@@ -18,6 +18,15 @@ lint:
 
 unit:
 	$(PYTHON) -m unittest discover -s tests/unit -p 'test_*.py'
+
+test-release-budget:
+	$(PYTHON) -m unittest tests.unit.test_release_budget
+
+test-publisher-identity:
+	$(PYTHON) -m unittest tests.unit.test_publisher_identity
+
+test-external-contract:
+	$(PYTHON) -m unittest tests.contract.test_external_consumer_contract
 
 test-reconciliation:
 	$(PYTHON) -m unittest tests.unit.test_release_output_reconciliation tests.unit.test_release_pr_reconciliation tests.unit.test_chart_lifecycle_generation tests.unit.test_derive_required_checks

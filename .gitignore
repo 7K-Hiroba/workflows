@@ -8,6 +8,7 @@ node_modules/
 dist/
 build/
 .tmp/
+.hiroba-cache/
 *.log
 /diagnostics/
 /evidence/

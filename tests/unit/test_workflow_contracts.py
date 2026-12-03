@@ -31,7 +31,7 @@ PUBLIC = [
     "release-extension.yml",
     "edge.yml",
 ]
-INTERNAL = ["library-ci.yml", "scaffold-ci.yml", "nightly.yml", "publish-rehearsal.yml", "library-release.yml"]
+INTERNAL = ["library-ci.yml", "scaffold-ci.yml", "nightly.yml", "library-release.yml"]
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -71,9 +71,9 @@ class WorkflowContractTests(unittest.TestCase):
         release = yaml.safe_load((WORKFLOWS / "release.yml").read_text())
         for name in ("validate", "packages", "go", "ui", "chart", "observability", "compat", "runtime", "stack"):
             self.assertEqual(release["jobs"][name]["with"]["source-sha"], "${{ needs.plan.outputs.source-sha }}")
-        for name in ("release-chart.yml", "release-smoke-suite.yml"):
-            data = yaml.safe_load((WORKFLOWS / name).read_text())
-            self.assertEqual(data["jobs"]["test"]["with"]["source-sha"], "${{ inputs.source-sha }}")
+        data = yaml.safe_load((WORKFLOWS / "release-chart.yml").read_text())
+        self.assertEqual(data["jobs"]["test"]["with"]["source-sha"], "${{ inputs.source-sha }}")
+        self.assertEqual(data["jobs"]["test"]["if"], "inputs.standalone")
 
     def test_library_scripts_use_resolved_same_commit_checkout(self) -> None:
         for path in WORKFLOWS.glob("*.yml"):
@@ -107,20 +107,47 @@ class WorkflowContractTests(unittest.TestCase):
             workflow = yaml.safe_load((WORKFLOWS / workflow_name).read_text())
             for job_name in job_names:
                 with self.subTest(workflow=workflow_name, job=job_name):
-                    steps = [step for step in workflow["jobs"][job_name]["steps"] if "EXPECTED_PUBLISHER" in step.get("env", {})]
+                    steps = [step for step in workflow["jobs"][job_name]["steps"] if "EXPECTED_PUBLISHER" in step.get("env", {}) and ".hiroba/workflows/scripts/verify-release.sh" in step.get("run", "")]
                     self.assertEqual(len(steps), 1)
                     env = steps[0]["env"]
                     escaped_name = workflow_name.replace(".", "\\.")
-                    expected = f"^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/{escaped_name}@${{{{ github.ref }}}}$"
+                    expected = f"^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/{escaped_name}@${{{{ job.workflow_sha }}}}$"
                     self.assertEqual(env["EXPECTED_PUBLISHER"], expected)
                     self.assertEqual(env["WORKFLOW_SHA"], "${{ job.workflow_sha }}")
                     self.assertTrue(env["SOURCE_SHA"])
-                    pattern = env["EXPECTED_PUBLISHER"].replace("${{ github.ref }}", "refs/heads/main")
-                    identity = f"https://github.com/7K-Hiroba/workflows/.github/workflows/{workflow_name}@refs/heads/main"
+                    sha = "5402252160db6fa514fb3e49f99ac26ea87d9ce9"
+                    pattern = env["EXPECTED_PUBLISHER"].replace("${{ job.workflow_sha }}", sha)
+                    identity = f"https://github.com/7K-Hiroba/workflows/.github/workflows/{workflow_name}@{sha}"
                     self.assertIsNotNone(re.fullmatch(pattern, identity))
                     self.assertNotIn(".*", pattern)
-                    for different_ref in ("refs/heads/main-next", "refs/heads/feature", "refs/tags/main", "a" * 40):
-                        self.assertIsNone(re.fullmatch(pattern, identity.replace("refs/heads/main", different_ref)))
+                    for different_ref in ("refs/heads/main", "main", sha[:12], "a" * 40):
+                        self.assertIsNone(re.fullmatch(pattern, identity.replace(sha, different_ref)))
+
+    def test_publisher_oidc_preflight_precedes_every_registry_mutation_and_signing(self) -> None:
+        expected_jobs = {
+            "release-oci.yml": ("publish",),
+            "release-extension.yml": ("backend", "ui"),
+            "release-chart.yml": ("publish",),
+            "release-smoke-suite.yml": ("publish",),
+        }
+        for workflow_name, job_names in expected_jobs.items():
+            workflow = yaml.safe_load((WORKFLOWS / workflow_name).read_text())
+            for job_name in job_names:
+                with self.subTest(workflow=workflow_name, job=job_name):
+                    steps = workflow["jobs"][job_name]["steps"]
+                    guards = [index for index, step in enumerate(steps) if "check-publisher-identity.py" in step.get("run", "")]
+                    self.assertEqual(len(guards), 1)
+                    guard = steps[guards[0]]
+                    self.assertEqual(guard["env"]["WORKFLOW_SHA"], "${{ job.workflow_sha }}")
+                    self.assertEqual(guard["env"]["WORKFLOW_PATH"], "${{ job.workflow_file_path }}")
+                    self.assertEqual(guard["env"]["SOURCE_REPOSITORY"], "${{ github.repository }}")
+                    self.assertIn("${{ job.workflow_sha }}", guard["env"]["EXPECTED_PUBLISHER"])
+                    for index, step in enumerate(steps):
+                        command = step.get("run", "")
+                        if any(mutation in command for mutation in ("package-and-publish.sh", "release-chart.sh", "release-backend.sh", "sign-and-attest.sh", "verify-release.sh")):
+                            self.assertLess(guards[0], index, command)
+                            self.assertIn("release-budget.py exec", command)
+                            self.assertIn("needs.approval.outputs.deadline", command)
 
     def test_every_release_verification_step_receives_github_token(self) -> None:
         expected = {
@@ -135,7 +162,7 @@ class WorkflowContractTests(unittest.TestCase):
             workflow = yaml.safe_load(path.read_text())
             for job_name, job in workflow["jobs"].items():
                 for step in job.get("steps", []):
-                    if step.get("run") == ".hiroba/workflows/scripts/verify-release.sh":
+                    if ".hiroba/workflows/scripts/verify-release.sh" in step.get("run", ""):
                         verify_steps[(path.name, job_name)] = step
         self.assertEqual(set(verify_steps), expected)
         for identity, step in verify_steps.items():
@@ -144,7 +171,32 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertEqual(env.get("GH_TOKEN"), "${{ github.token }}")
                 for field in ("SOURCE_SHA", "WORKFLOW_SHA", "ARTIFACT_DIGEST", "REQUIRED_LANES", "VERIFICATION_RECEIPT"):
                     self.assertTrue(env.get(field), field)
-                self.assertIn("${{ github.ref }}", env["EXPECTED_PUBLISHER"])
+                self.assertIn("${{ job.workflow_sha }}", env["EXPECTED_PUBLISHER"])
+                self.assertNotIn("${{ github.ref }}", env["EXPECTED_PUBLISHER"])
+
+    def test_release_graph_has_thirty_minute_backstops_budget_guards_and_readonly_watchdog(self) -> None:
+        names = [name for name in PUBLIC if name != "edge.yml"] + ["library-release.yml"]
+        for name in names:
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS / name).read_text()
+                workflow = yaml.safe_load(text)
+                for job_name, job in workflow["jobs"].items():
+                    if "uses" in job:
+                        continue
+                    self.assertIn("timeout-minutes", job, job_name)
+                    self.assertLessEqual(job["timeout-minutes"], 30, job_name)
+                self.assertNotIn("actions: write", text)
+                self.assertNotIn("pull_request_target", text)
+                self.assertNotRegex(text, r"(?:rerun|retry-action|nick-fields/retry)")
+        release_text = (WORKFLOWS / "release.yml").read_text()
+        release = yaml.safe_load(release_text)
+        for job in ("budget", "watchdog", "protected-approval", "publish-start", "publish-result", "indexes-start", "indexes-result"):
+            self.assertIn(job, release["jobs"])
+        self.assertEqual(release["jobs"]["watchdog"]["permissions"]["actions"], "read")
+        self.assertNotIn("packages", release["jobs"]["watchdog"]["permissions"])
+        self.assertIn("release-budget.py watch", release_text)
+        self.assertIn("release-budget.py validate", release_text)
+        self.assertIn("inari.release-budget.v1", (ROOT / "schemas/release-budget-v1.schema.json").read_text())
 
     def test_forbidden_dependencies_and_distribution_are_absent(self) -> None:
         for path in WORKFLOWS.glob("*.yml"):
@@ -228,7 +280,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(publish["with"]["backend-enabled"], "${{ needs.plan.outputs.has-extension == 'true' }}")
         self.assertEqual(publish["with"]["ui-enabled"], "${{ needs.plan.outputs.has-ui == 'true' }}")
         self.assertIn("((needs.plan.outputs.has-extension != 'true' && needs.plan.outputs.has-ui != 'true') || needs.publish-extension.result == 'success')", release["jobs"]["indexes"]["if"])
-        result = next(step for step in release["jobs"]["result"]["steps"] if step.get("id") == "result")
+        result = next(step for step in release["jobs"]["result"]["steps"] if step.get("id") == "budget-finish")
         self.assertIn('[[ "$HAS_EXTENSION" != true && "$HAS_UI" != true || "$EXTENSION" == success ]]', result["run"])
 
     def test_artifact_uploads_use_normalized_consumer_root(self) -> None:
@@ -332,6 +384,20 @@ class WorkflowContractTests(unittest.TestCase):
         workflow = yaml.safe_load((WORKFLOWS / "release-chart.yml").read_text())
         condition = workflow["jobs"]["publish"]["if"]
         self.assertTrue(condition.startswith("always() &&"), condition)
+        self.assertEqual(workflow["jobs"]["test"]["if"], "inputs.standalone")
+
+    def test_coordinated_publishers_consume_existing_tests_without_duplicate_clusters(self) -> None:
+        chart = yaml.safe_load((WORKFLOWS / "release-chart.yml").read_text())
+        self.assertEqual(chart["jobs"]["test"]["if"], "inputs.standalone")
+        self.assertIn("inputs.standalone == false", chart["jobs"]["publish"]["if"])
+        chart_text = (WORKFLOWS / "release-chart.yml").read_text()
+        self.assertIn("missing coordinated chart evidence", chart_text)
+        smoke = yaml.safe_load((WORKFLOWS / "release-smoke-suite.yml").read_text())
+        self.assertNotIn("test", smoke["jobs"])
+        self.assertEqual(smoke["jobs"]["result"]["needs"], ["budget", "publish"])
+        smoke_text = (WORKFLOWS / "release-smoke-suite.yml").read_text()
+        self.assertIn("runtime-smoke-evidence/evidence/runtime-smoke.json", smoke_text)
+        self.assertNotIn("uses: $/.github/workflows/test-runtime-smoke.yml", smoke_text)
 
     def test_standalone_chart_release_derives_stack_evidence_from_exact_source(self) -> None:
         text = (WORKFLOWS / "release-chart.yml").read_text()
@@ -381,7 +447,7 @@ class WorkflowContractTests(unittest.TestCase):
         tagged_plan = repair.index("discover-components.py", repair.index('git -C consumer checkout --detach "$sha"'))
         self.assertIn("chart-release-evidence.py", repair[tagged_plan:])
 
-    def test_coordinated_chart_retest_does_not_reupload_immutable_lifecycle_artifacts(self) -> None:
+    def test_only_standalone_chart_retest_uploads_immutable_lifecycle_artifacts(self) -> None:
         chart_ci = yaml.safe_load((WORKFLOWS / "ci-chart.yml").read_text())
         inputs = chart_ci.get("on", chart_ci.get(True))["workflow_call"]["inputs"]
         self.assertEqual(inputs["upload-lifecycle-evidence"], {"type": "boolean", "default": True})
@@ -394,7 +460,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(uploads[0]["if"], "always() && inputs.upload-lifecycle-evidence")
 
         chart_release = yaml.safe_load((WORKFLOWS / "release-chart.yml").read_text())
-        self.assertEqual(chart_release["jobs"]["test"]["with"]["upload-lifecycle-evidence"], "${{ inputs.standalone }}")
+        self.assertEqual(chart_release["jobs"]["test"]["if"], "inputs.standalone")
+        self.assertIs(chart_release["jobs"]["test"]["with"]["upload-lifecycle-evidence"], True)
 
     def test_stack_lifecycle_evidence_is_wired_through_release_and_repair(self) -> None:
         release_path = WORKFLOWS / "release.yml"
@@ -413,11 +480,9 @@ class WorkflowContractTests(unittest.TestCase):
         repair = yaml.safe_load(repair_path.read_text())
         self.assertEqual(repair["jobs"]["stack"]["uses"], "$/.github/workflows/test-stack.yml")
         self.assertEqual(repair["jobs"]["stack"]["if"], "inputs.standalone")
-        self.assertEqual(repair["jobs"]["publish"]["needs"], ["test", "stack"])
+        self.assertEqual(repair["jobs"]["publish"]["needs"], ["budget", "test", "stack", "ready", "approval"])
         self.assertIn("stack", repair["jobs"]["result"]["needs"])
 
-        rehearsal = (WORKFLOWS / "publish-rehearsal.yml").read_text()
-        self.assertIn("required-lanes: chart stack-lifecycle", rehearsal)
         caller = (ROOT / "scaffold/.github/workflows/chart-repair.yml.template").read_text()
         self.assertIn('required-lanes: "${{ needs.resolve.outputs.required-lanes }}"', caller)
         self.assertIn("required-lanes", yaml.safe_load(caller)["jobs"]["resolve"]["outputs"])
@@ -441,20 +506,13 @@ class WorkflowContractTests(unittest.TestCase):
         manifest_runs = "\n".join(step.get("run", "") for step in workflow["jobs"]["manifests"]["steps"])
         self.assertIn('test-packages.sh', manifest_runs)
 
-    def test_full_matrix_rehearsal_lanes_are_gated_and_wired(self) -> None:
-        rehearsal = yaml.safe_load((WORKFLOWS / "publish-rehearsal.yml").read_text())
-        fixture = rehearsal.get("on", rehearsal.get(True))["workflow_dispatch"]["inputs"]["fixture"]
-        self.assertEqual(fixture["default"], "scaffold")
-        self.assertEqual(fixture["options"], ["scaffold", "chartless-observability", "nonplugin-helm", "chartless-manifests", "artifact-manifests"])
-        full = rehearsal["jobs"]["full"]
-        self.assertEqual(full["needs"], ["resolve"])
-        self.assertEqual(full["with"]["root"], "${{ needs.resolve.outputs.root }}")
-        self.assertTrue(full["with"]["rehearsal"])
-        resolve = rehearsal["jobs"]["resolve"]["steps"][0]["run"]
-        for root in ("scaffold", "tests/fixtures/chartless-observability", "tests/fixtures/non-plugin-runtime", "tests/fixtures/chartless-runtime", "tests/fixtures/artifact-bound-runtime"):
-            self.assertIn(root, resolve)
-        release_graphs = [name for name, job in rehearsal["jobs"].items() if job.get("uses", "").endswith("/release.yml")]
-        self.assertEqual(release_graphs, ["full"], "one dispatch must run exactly one release graph so artifact names remain run-scoped")
+    def test_same_repository_fixture_dispatcher_is_replaced_by_external_contract(self) -> None:
+        self.assertFalse((WORKFLOWS / "publish-rehearsal.yml").exists())
+        self.assertFalse((WORKFLOWS / "contract-rehearsal.yml").exists())
+        for path in WORKFLOWS.glob("*.yml"):
+            self.assertNotIn("publish-rehearsal.yml", path.read_text())
+        self.assertTrue((ROOT / "scripts/render-external-consumer-contract.py").is_file())
+        self.assertTrue((ROOT / "tests/contract/test_external_consumer_contract.py").is_file())
 
     def test_chartless_rehearsal_publishes_required_packages_through_aggregate_chain(self) -> None:
         result = subprocess.run([
@@ -508,7 +566,7 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertTrue(jobs[name]["if"].startswith("always() && "), jobs[name]["if"])
         self.assertIn("needs.indexes.outputs.status == 'success'", jobs["channels"]["if"])
 
-        result_step = jobs["result"]["steps"][0]
+        result_step = next(step for step in jobs["result"]["steps"] if step.get("id") == "budget-finish")
         for flag in ("HAS_PACKAGES", "HAS_TEMPLATES", "HAS_CHART", "HAS_EXTENSION", "HAS_UI", "HAS_SMOKE"):
             self.assertIn(flag, result_step["env"])
         for flag, result_name in (
@@ -599,7 +657,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("channels", release["jobs"]["edge-release"]["needs"])
         self.assertIn("needs.channels.outputs.status == 'success'", release["jobs"]["edge-release"]["if"])
 
-    def test_publish_rehearsal_permission_chain_is_complete_and_scoped(self) -> None:
+    def test_release_permission_chain_is_complete_and_scoped(self) -> None:
         approved = {"contents": "write", "actions": "read", "packages": "write", "id-token": "write", "attestations": "write", "artifact-metadata": "write"}
         access_level = {"none": 0, "read": 1, "write": 2}
         workflows = {path.name: yaml.safe_load(path.read_text()) for path in WORKFLOWS.glob("*.yml")}
@@ -653,10 +711,8 @@ class WorkflowContractTests(unittest.TestCase):
                         failures.append(f"{owner} grants {scope}: {granted}; {called} requires {access}")
                 audit(called)
 
-        audit("publish-rehearsal.yml")
+        audit("release.yml")
         expected_edges = {
-            ("publish-rehearsal.yml", "full", "release.yml"),
-            ("publish-rehearsal.yml", "reuse-chart", "release-chart.yml"),
             ("release.yml", "validate", "validate-packages.yml"),
             ("release.yml", "packages", "test-packages.yml"),
             ("release.yml", "go", "ci-go-extension.yml"),
@@ -674,12 +730,10 @@ class WorkflowContractTests(unittest.TestCase):
             ("release.yml", "indexes", "release-oci.yml"),
             ("release-chart.yml", "test", "ci-chart.yml"),
             ("release-chart.yml", "stack", "test-stack.yml"),
-            ("release-smoke-suite.yml", "test", "test-runtime-smoke.yml"),
         }
         self.assertEqual(checked_edges, expected_edges)
         self.assertEqual(failures, [])
         self.assertEqual(workflows["release.yml"]["permissions"], approved)
-        self.assertEqual(workflows["publish-rehearsal.yml"]["jobs"]["reuse-chart"]["permissions"]["contents"], "read")
 
     def test_attestation_writers_have_artifact_metadata_permission(self) -> None:
         expected = {
@@ -688,7 +742,6 @@ class WorkflowContractTests(unittest.TestCase):
             "release-chart.yml": [("jobs", "publish")],
             "release-extension.yml": [("jobs", "backend"), ("jobs", "ui")],
             "release-smoke-suite.yml": [("jobs", "publish")],
-            "publish-rehearsal.yml": [("jobs", "full"), ("jobs", "reuse-chart")],
             "edge.yml": [("jobs", "release")],
             "scaffold/.github/workflows/release.yml.template": [("jobs", "release")],
             "scaffold/.github/workflows/edge.yml.template": [("jobs", "edge")],
@@ -721,7 +774,6 @@ class WorkflowContractTests(unittest.TestCase):
             ROOT / "scaffold/.github/workflows/edge.yml.template",
             ROOT / "scaffold/.github/workflows/chart-repair.yml.template",
             WORKFLOWS / "library-release.yml",
-            WORKFLOWS / "publish-rehearsal.yml",
         ]
         for path in paths:
             with self.subTest(path=path.name):
@@ -765,7 +817,8 @@ class WorkflowContractTests(unittest.TestCase):
         release = workflow["jobs"]["release"]
         dispatch = workflow.get("on", workflow.get(True, {}))["workflow_dispatch"]["inputs"]
         self.assertIs(dispatch.get("expected_source_sha", {}).get("required"), True)
-        self.assertEqual(release["environment"], "release")
+        self.assertEqual(workflow["jobs"]["budget"]["environment"], "release")
+        self.assertNotIn("environment", release)
         self.assertEqual(release["permissions"], {"contents": "write", "id-token": "write", "actions": "read"})
         app = next(step for step in release["steps"] if str(step.get("uses", "")).startswith("actions/create-github-app-token@"))
         self.assertEqual(app["with"]["app-id"], "${{ vars.HIROBA_RELEASE_APP_ID }}")
@@ -799,7 +852,7 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn(fragment, signed["run"])
         self.assertLess(signed["run"].rindex('[[ "$remote" == "$EXPECTED_SOURCE_SHA" ]]'), signed["run"].index('git -C consumer tag -s -a "$tag"'))
         self.assertIn("gh release create", signed["run"])
-        self.assertIn("(\n  cd consumer\n  gh release create", signed["run"])
+        self.assertIn("cd consumer && gh release create", signed["run"])
         self.assertIn('git -C consumer config user.name "hiroba-release[bot]"', signed["run"])
         self.assertIn('git -C consumer config user.email "hiroba-release[bot]@users.noreply.github.com"', signed["run"])
         self.assertIn('"$SOURCE_SHA"', signed["run"])
@@ -812,20 +865,21 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(setup_go["with"]["go-version"], "1.27.0")
         self.assertIn("go install github.com/sigstore/gitsign@v0.18.0", text)
 
-        self.assertEqual(text.count("(\n            cd consumer\n            gitsign verify-tag"), 2)
+        self.assertEqual(text.count("cd consumer && gitsign verify-tag"), 2)
         self.assertEqual(text.count("gitsign verify-tag --certificate-oidc-issuer"), 2)
         self.assertNotIn("gitsign verify --certificate-oidc-issuer", text)
-        patterns = re.findall(r'--certificate-identity-regexp "([^"]+)"', text)
+        patterns = re.findall(r'EXPECTED_TAG_SIGNER: "([^"]+)"', text)
         self.assertEqual(len(patterns), 2)
-        identity = "https://github.com/7K-Hiroba/workflows/.github/workflows/library-release.yml@refs/heads/main"
+        sha = "5402252160db6fa514fb3e49f99ac26ea87d9ce9"
+        identity = f"https://github.com/7K-Hiroba/workflows/.github/workflows/library-release.yml@{sha}"
         for pattern in patterns:
-            self.assertIn("${{ github.ref }}", pattern)
-            self.assertNotIn("job.workflow_sha", pattern)
-            actual = pattern.replace("\\\\", "\\").replace("${{ github.ref }}", "refs/heads/main")
+            self.assertNotIn("github.ref", pattern)
+            self.assertIn("${{ job.workflow_sha }}", pattern)
+            actual = pattern.replace("\\\\", "\\").replace("${{ job.workflow_sha }}", sha)
             self.assertIsNotNone(re.fullmatch(actual, identity))
             self.assertNotIn(".*", actual)
-            for different_ref in ("88f60a279b6676689e75388a080130d1902674f9", "refs/heads/main-next", "refs/heads/feature", "refs/tags/main"):
-                self.assertIsNone(re.fullmatch(actual, identity.replace("refs/heads/main", different_ref)))
+            for different_ref in ("88f60a279b6676689e75388a080130d1902674f9", "refs/heads/main", "main", sha[:12]):
+                self.assertIsNone(re.fullmatch(actual, identity.replace(sha, different_ref)))
 
     def test_library_release_exact_r_guards_fail_before_tag(self) -> None:
         workflow = yaml.safe_load((WORKFLOWS / "library-release.yml").read_text())
@@ -905,7 +959,7 @@ exit 2
         self.assertIn("artifact-extension-ui", names)
         release = yaml.safe_load((WORKFLOWS / "release.yml").read_text())
         downloads = [step for step in release["jobs"]["finalize"]["steps"] if str(step.get("uses", "")).startswith("actions/download-artifact@")]
-        patterns = [step["with"]["pattern"] for step in downloads]
+        patterns = [step["with"]["pattern"] for step in downloads if "pattern" in step["with"]]
         self.assertTrue(any(fnmatch.fnmatch("artifact-extension-ui", pattern) for pattern in patterns))
 
     def test_release_please_contract_job_is_locked_and_non_publishing(self) -> None:

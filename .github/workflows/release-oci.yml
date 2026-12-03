@@ -13,11 +13,29 @@ on:
       required-lanes: {type: string, default: validate}
       edge: {type: boolean, default: false}
       rehearsal: {type: boolean, default: false}
+      budget-deadline: {type: string, default: ""}
+      approval-required: {type: boolean, default: true}
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
 permissions: {contents: read}
 jobs:
+  budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {contents: read}
+    outputs: {deadline: "${{ steps.budget.outputs.deadline }}"}
+    steps:
+      - id: budget
+        run: |
+          set -euo pipefail
+          now=$(date +%s)
+          deadline="${{ inputs.budget-deadline }}"
+          if [[ -z "$deadline" ]]; then deadline=$((now + 1800)); fi
+          [[ "$deadline" =~ ^[0-9]+$ ]] || exit 2
+          (( deadline > now && deadline <= now + 1800 )) || { echo "invalid or exhausted parent deadline" >&2; exit 1; }
+          echo "deadline=$deadline" >> "$GITHUB_OUTPUT"
   prepare:
+    needs: [budget]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs: {artifacts: "${{ steps.prepare.outputs.artifacts }}"}
@@ -46,16 +64,49 @@ jobs:
               --source-sha "${{ inputs.source-sha }}" --output evidence/release-evidence.json
             args+=(--evidence evidence/release-evidence.json)
           fi
-          python3 .hiroba/workflows/scripts/prepare-oci-artifacts.py "${args[@]}" > artifacts.json
+          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.budget.outputs.deadline }}" --reservation-seconds 60 -- \
+            python3 .hiroba/workflows/scripts/prepare-oci-artifacts.py "${args[@]}" > artifacts.json
           jq -e 'length > 0' artifacts.json >/dev/null
           echo "artifacts=$(cat artifacts.json)" >> "$GITHUB_OUTPUT"
+  ready:
+    needs: [budget, prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {contents: read}
+    outputs: {wait-start: "${{ steps.ready.outputs.wait-start }}", deadline: "${{ steps.ready.outputs.deadline }}"}
+    steps:
+      - id: ready
+        run: |
+          now=$(date +%s)
+          (( ${{ needs.budget.outputs.deadline }} > now )) || exit 1
+          echo "wait-start=$now" >> "$GITHUB_OUTPUT"
+          echo "deadline=${{ needs.budget.outputs.deadline }}" >> "$GITHUB_OUTPUT"
+  approval:
+    needs: [ready]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.approval-required && inputs.environment || '' }}
+    permissions: {contents: read}
+    outputs: {deadline: "${{ steps.approval.outputs.deadline }}"}
+    steps:
+      - id: approval
+        run: |
+          set -euo pipefail
+          now=$(date +%s)
+          deadline=${{ needs.ready.outputs.deadline }}
+          if [[ "${{ inputs.approval-required }}" == true ]]; then
+            remaining=$(( deadline - ${{ needs.ready.outputs.wait-start }} ))
+            (( remaining > 0 )) || exit 1
+            deadline=$(( now + remaining ))
+          fi
+          (( deadline > now && deadline <= now + 1800 )) || exit 1
+          echo "deadline=$deadline" >> "$GITHUB_OUTPUT"
   publish:
     if: needs.prepare.result == 'success' && needs.prepare.outputs.artifacts != '[]'
-    needs: [prepare]
+    needs: [budget, prepare, ready, approval]
     strategy: {fail-fast: false, matrix: {artifact: "${{ fromJSON(needs.prepare.outputs.artifacts) }}"}}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: ${{ inputs.environment }}
     permissions: {contents: read, packages: write, id-token: write, attestations: write, actions: read, artifact-metadata: write}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -72,6 +123,17 @@ jobs:
       - run: .hiroba/workflows/scripts/install-ci-tools.sh crane
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: {name: "${{ inputs.evidence-name }}", path: evidence}
+      - name: Verify reusable publisher OIDC before any registry mutation or signing
+        env:
+          PRODUCER_REPOSITORY: 7K-Hiroba/workflows
+          SOURCE_REPOSITORY: "${{ github.repository }}"
+          WORKFLOW_SHA: "${{ job.workflow_sha }}"
+          WORKFLOW_PATH: "${{ job.workflow_file_path }}"
+          EXPECTED_PUBLISHER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release-oci\\.yml@${{ job.workflow_sha }}$"
+        run: |
+          python3 .hiroba/workflows/scripts/check-publisher-identity.py \
+            --producer-repository "$PRODUCER_REPOSITORY" --source-repository "$SOURCE_REPOSITORY" \
+            --workflow-sha "$WORKFLOW_SHA" --workflow-path "$WORKFLOW_PATH" --expected-publisher "$EXPECTED_PUBLISHER"
       - name: Log in to GHCR
         env: {TOKEN: "${{ secrets.GITHUB_TOKEN }}"}
         run: echo "$TOKEN" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
@@ -86,7 +148,8 @@ jobs:
             --artifact-type "${{ matrix.artifact.mediaType }}" --channel "${{ matrix.artifact.channel }}" \
             --source-sha "${{ matrix.artifact.sourceSha }}" --output "$output")
           if [[ -n "${{ matrix.artifact.file }}" ]]; then args+=(--file "${{ matrix.artifact.file }}"); fi
-          .hiroba/workflows/scripts/package-and-publish.sh "${args[@]}"
+          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.approval.outputs.deadline }}" --reservation-seconds 60 -- \
+            .hiroba/workflows/scripts/package-and-publish.sh "${args[@]}"
           echo "digest=$(jq -r .digest "$output")" >> "$GITHUB_OUTPUT"
       - name: Sign and attach release-linked test evidence
         env:
@@ -107,7 +170,9 @@ jobs:
           EVIDENCE_DIR: evidence
           REQUIRED_LANES: "${{ inputs.required-lanes }}"
           PREDICATE_OUT: "evidence/test-${{ matrix.artifact.key }}.json"
-        run: .hiroba/workflows/scripts/sign-and-attest.sh
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.approval.outputs.deadline }}" --reservation-seconds 60 -- .hiroba/workflows/scripts/sign-and-attest.sh
+      - name: Reserve remaining budget before registry provenance attestation
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.approval.outputs.deadline }}" --reservation-seconds 30 -- true
       - name: Attach SLSA v1 provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
@@ -125,11 +190,11 @@ jobs:
           SOURCE_SHA: "${{ matrix.artifact.sourceSha }}"
           WORKFLOW_SHA: "${{ job.workflow_sha }}"
           REQUIRED_LANES: "${{ inputs.required-lanes }}"
-          EXPECTED_PUBLISHER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release-oci\\.yml@${{ github.ref }}$"
+          EXPECTED_PUBLISHER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release-oci\\.yml@${{ job.workflow_sha }}$"
           WORKFLOW_PATH: "${{ job.workflow_file_path }}"
           RELEASE_TAG: "${{ matrix.artifact.releaseTag }}"
           VERIFICATION_RECEIPT: "evidence/receipt-${{ matrix.artifact.key }}.json"
-        run: .hiroba/workflows/scripts/verify-release.sh
+        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ needs.approval.outputs.deadline }}" --reservation-seconds 60 -- .hiroba/workflows/scripts/verify-release.sh
       - name: Record receipt-backed verification
         run: python3 .hiroba/workflows/scripts/mark-artifact-verified.py --artifact "evidence/artifact-${{ matrix.artifact.key }}.json" --receipt "evidence/receipt-${{ matrix.artifact.key }}.json" --predicate "evidence/test-${{ matrix.artifact.key }}.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -141,6 +206,7 @@ jobs:
     if: always()
     needs: [prepare, publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     outputs: {status: "${{ steps.result.outputs.status }}"}
     steps:
       - id: result

@@ -22,13 +22,15 @@ class ChannelCoordinatorTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.log = self.root / "calls.log"
+        state = self.root / "channel-state"
+        state.mkdir()
         oras = self.bin / "oras"
-        oras.write_text("#!/usr/bin/env bash\necho oras \"$@\" >> \"$CALL_LOG\"\n")
+        oras.write_text("#!/usr/bin/env bash\necho oras \"$@\" >> \"$CALL_LOG\"\nrepository=${2%@*}\ndigest=${2#*@}\nkey=$(printf '%s' \"$repository:$3\" | sha256sum | awk '{print $1}')\nprintf '%s' \"$digest\" > \"$STATE/$key\"\n")
         crane = self.bin / "crane"
-        crane.write_text("#!/usr/bin/env bash\necho crane \"$@\" >> \"$CALL_LOG\"\necho \"$DIGEST\"\n")
+        crane.write_text("#!/usr/bin/env bash\necho crane \"$@\" >> \"$CALL_LOG\"\nkey=$(printf '%s' \"$2\" | sha256sum | awk '{print $1}')\nif [[ -f \"$STATE/$key\" ]]; then cat \"$STATE/$key\"; else echo \"$OLD_DIGEST\"; fi\n")
         oras.chmod(0o755)
         crane.chmod(0o755)
-        self.env = {**os.environ, "PATH": str(self.bin) + ":" + os.environ["PATH"], "CALL_LOG": str(self.log), "DIGEST": DIGEST}
+        self.env = {**os.environ, "PATH": str(self.bin) + ":" + os.environ["PATH"], "CALL_LOG": str(self.log), "DIGEST": DIGEST, "OLD_DIGEST": "sha256:" + "e" * 64, "STATE": str(state)}
         self.plan = self.root / "plan.json"
         self.plan.write_text(json.dumps({
             "app": "app",
@@ -67,12 +69,15 @@ class ChannelCoordinatorTests(unittest.TestCase):
         }))
         return path
 
-    def run_coordinator(self, mode: str = "normal") -> subprocess.CompletedProcess[str]:
-        return subprocess.run([
+    def run_coordinator(self, mode: str = "normal", run_id: str = "123", run_attempt: str = "1") -> subprocess.CompletedProcess[str]:
+        command = [
             str(ROOT / ".venv/bin/python"), str(SCRIPT), "--plan", str(self.plan), "--evidence", str(self.evidence),
             "--source-sha", SOURCE, "--registry-prefix", "ghcr.io/7k-hiroba", "--mode", mode,
             "--report", str(self.root / "channel-reconciliation.json"),
-        ], env=self.env, text=True, capture_output=True, check=False)
+        ]
+        if mode == "rehearsal":
+            command.extend(["--run-id", run_id, "--run-attempt", run_attempt])
+        return subprocess.run(command, env=self.env, text=True, capture_output=True, check=False)
 
     def test_moves_all_channels_only_after_every_receipt_validates(self) -> None:
         result = self.run_coordinator()
@@ -97,7 +102,6 @@ class ChannelCoordinatorTests(unittest.TestCase):
     def test_second_move_failure_rolls_back_and_reports_reconciliation(self) -> None:
         old_digest = "sha256:" + "d" * 64
         state = self.root / "channel-state"
-        state.mkdir()
         count = self.root / "move-count"
         oras = self.bin / "oras"
         oras.write_text("""#!/usr/bin/env bash
@@ -147,21 +151,70 @@ if [[ -f \"$STATE/$key\" ]]; then cat \"$STATE/$key\"; else echo \"$OLD_DIGEST\"
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(self.log.exists())
 
-    def test_rehearsal_validates_without_moving_channels(self) -> None:
+    def prepare_rehearsal(self) -> None:
         for path in self.evidence.glob("artifact-*.json"):
             data = json.loads(path.read_text())
             data["channel"] = ""
             data["tag"] = SOURCE
             data["testEvidence"]["releaseTag"] = f"ci-{SOURCE[:12]}"
             path.write_text(json.dumps(data))
-        self.assertEqual({path.name for path in self.evidence.glob("artifact-*.json")}, {
-            "artifact-catalog-app.json",
-            "artifact-templates-service.json",
-            "artifact-index-catalog.json",
-            "artifact-index-template.json",
-        })
-        result = self.run_coordinator("rehearsal")
+
+    def test_rehearsal_moves_only_run_scoped_channels_then_canonical_noop(self) -> None:
+        self.prepare_rehearsal()
+        state = self.root / "channel-state"
+        crane = self.bin / "crane"
+        crane.write_text("""#!/usr/bin/env bash
+set -e
+echo crane \"$@\" >> \"$CALL_LOG\"
+key=$(printf '%s' \"$2\" | sha256sum | awk '{print $1}')
+if [[ -f \"$STATE/$key\" ]]; then cat \"$STATE/$key\"; else echo \"$OLD_DIGEST\"; fi
+""")
+        oras = self.bin / "oras"
+        oras.write_text("""#!/usr/bin/env bash
+set -e
+echo oras \"$@\" >> \"$CALL_LOG\"
+repository=${2%@*}
+digest=${2#*@}
+key=$(printf '%s' \"$repository:$3\" | sha256sum | awk '{print $1}')
+printf '%s' \"$digest\" > \"$STATE/$key\"
+""")
+        crane.chmod(0o755)
+        oras.chmod(0o755)
+        self.env.update({"STATE": str(state), "OLD_DIGEST": "sha256:" + "e" * 64})
+        result = self.run_coordinator("rehearsal", run_id="456", run_attempt="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.log.read_text()
+        self.assertEqual(calls.count("oras tag"), 4)
+        self.assertEqual(calls.count("ci-456-1"), 12)  # snapshot/readback plus one move per destination
+        for forbidden in (":latest", ":stable", ":edge", " latest\n", " stable\n", " edge\n"):
+            self.assertNotIn(forbidden, calls)
+        first_report = json.loads((self.root / "channel-reconciliation.json").read_text())
+        self.assertFalse(first_report["noOp"])
+        self.assertEqual(first_report["channel"], "ci-456-1")
+        before = calls.count("oras tag")
+        second = self.run_coordinator("rehearsal", run_id="456", run_attempt="1")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(self.log.read_text().count("oras tag"), before)
+        second_report = json.loads((self.root / "channel-reconciliation.json").read_text())
+        self.assertTrue(second_report["noOp"])
+        self.assertTrue(all(move["currentDigest"] == DIGEST for move in second_report["moves"]))
+
+    def test_rehearsal_rejects_stable_aliases_nonfirst_attempt_and_artifact_channels(self) -> None:
+        self.prepare_rehearsal()
+        result = self.run_coordinator("rehearsal", run_attempt="2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("attempt 1", result.stderr)
+        self.assertFalse(self.log.exists())
+        result = self.run_coordinator("rehearsal", run_id="latest")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("decimal", result.stderr)
+        self.assertFalse(self.log.exists())
+        path = self.evidence / "artifact-index-catalog.json"
+        data = json.loads(path.read_text())
+        data["channel"] = "stable"
+        path.write_text(json.dumps(data))
+        result = self.run_coordinator("rehearsal")
+        self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.log.exists())
 
     def test_singular_template_evidence_is_rejected_without_fallback(self) -> None:

@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.5.0](https://github.com/7K-Hiroba/workflows/compare/v2.4.0...v2.5.0) (2026-12-03)
+
+
+### Features
+
+* enforce 30-minute generalized release contract ([#74](https://github.com/7K-Hiroba/workflows/issues/74)) ([b0cf8e2](https://github.com/7K-Hiroba/workflows/commit/b0cf8e2bdf769c7a34ac771883801fd06bd84d27))
+
 ## [2.4.0](https://github.com/7K-Hiroba/workflows/compare/v2.3.3...v2.4.0) (2026-12-02)
 
 

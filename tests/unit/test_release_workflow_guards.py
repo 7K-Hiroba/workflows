@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -67,11 +68,84 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
         data = workflow("library-release.yml")
         self.assertEqual(set(data["jobs"]), {"release"})
         self.assertEqual(data["jobs"]["release"]["environment"], "release")
-        self.assertEqual(data["jobs"]["release"]["permissions"], {"contents": "write"})
+        self.assertEqual(data["jobs"]["release"]["permissions"], {"contents": "read"})
         text = (WORKFLOWS / "library-release.yml").read_text()
         self.assertIn("gh release create", text)
         self.assertNotIn("check-runs", text)
-        self.assertNotIn("create-github-app-token", text)
+
+    def test_library_release_uses_the_exact_existing_app_for_tag_creation(self) -> None:
+        data = workflow("library-release.yml")
+        trigger = data.get("on", data.get(True, {}))
+        inputs = trigger["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["update_major"], {"type": "boolean", "default": False})
+        steps = data["jobs"]["release"]["steps"]
+        source_index = next(index for index, step in enumerate(steps) if step.get("name") == "Verify the selected immutable source")
+        app_index = next(index for index, step in enumerate(steps) if step.get("id") == "app")
+        contract_index = next(index for index, step in enumerate(steps) if step.get("id") == "app-contract")
+        release_index = next(index for index, step in enumerate(steps) if step.get("name") == "Create the ordinary GitHub Release once")
+        self.assertLess(source_index, app_index)
+        self.assertLess(app_index, contract_index)
+        self.assertLess(contract_index, release_index)
+
+        source = steps[source_index]
+        self.assertEqual(source["env"]["UPDATE_MAJOR"], "${{ inputs.update_major }}")
+        self.assertIn('[[ "$UPDATE_MAJOR" == false ]]', source["run"])
+        app = steps[app_index]
+        self.assertEqual(app["uses"], "actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510")
+        self.assertEqual(app["with"], {
+            "app-id": "${{ vars.HIROBA_RELEASE_APP_ID }}",
+            "private-key": "${{ secrets.HIROBA_RELEASE_PRIVATE_KEY }}",
+            "owner": "${{ github.repository_owner }}",
+            "repositories": "${{ github.event.repository.name }}",
+            "permission-contents": "write",
+        })
+        release = steps[release_index]
+        self.assertEqual(release["env"]["GH_TOKEN"], "${{ steps.app.outputs.token }}")
+        for forbidden in ("github.token", "GITHUB_TOKEN", "git push", "git tag"):
+            self.assertNotIn(forbidden, yaml.safe_dump(release))
+        self.assertIn('gh release create "$tag" --target "$EXPECTED_SOURCE_SHA"', release["run"])
+        self.assertIn(
+            '--notes "Reviewed immutable source $EXPECTED_SOURCE_SHA. Consumers pin to the full commit SHA."',
+            release["run"],
+        )
+
+    def test_library_release_app_identity_guard_fails_closed_before_mutation(self) -> None:
+        steps = workflow("library-release.yml")["jobs"]["release"]["steps"]
+        contract_index = next(index for index, step in enumerate(steps) if step.get("id") == "app-contract")
+        release_index = next(index for index, step in enumerate(steps) if step.get("name") == "Create the ordinary GitHub Release once")
+        self.assertLess(contract_index, release_index)
+        contract = steps[contract_index]
+        self.assertEqual(contract["env"], {
+            "APP_ID": "${{ vars.HIROBA_RELEASE_APP_ID }}",
+            "APP_SLUG": "${{ steps.app.outputs.app-slug }}",
+            "INSTALLATION_ID": "${{ steps.app.outputs.installation-id }}",
+        })
+        valid = {
+            "APP_ID": "5765894",
+            "APP_SLUG": "7k-hiroba-release-automation",
+            "INSTALLATION_ID": "182107532",
+        }
+        result = subprocess.run(["bash", "-c", contract["run"]], env=valid, text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cases = []
+        for key, wrong in (
+            ("APP_ID", "1"),
+            ("APP_SLUG", "another-app"),
+            ("INSTALLATION_ID", "1"),
+        ):
+            cases.append((f"missing-{key}", key, None))
+            cases.append((f"mismatched-{key}", key, wrong))
+        for name, key, value in cases:
+            with self.subTest(case=name):
+                env = dict(valid)
+                if value is None:
+                    del env[key]
+                else:
+                    env[key] = value
+                result = subprocess.run(["bash", "-c", contract["run"]], env=env, text=True, capture_output=True, check=False)
+                self.assertNotEqual(result.returncode, 0)
+        for forbidden in ("gh release", "git push", "git tag", "private-key", "PRIVATE_KEY"):
+            self.assertNotIn(forbidden, contract["run"])
 
     def test_normal_ci_has_no_publication_permissions(self) -> None:
         for name in (

@@ -27,6 +27,10 @@ class PrepareReleasePlanTests(unittest.TestCase):
         )
         self.assertEqual(synchronized.returncode, 0, synchronized.stdout + synchronized.stderr)
         subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "CI"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "ci@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-m", "fixture"], check=True, capture_output=True)
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -81,7 +85,7 @@ class PrepareReleasePlanTests(unittest.TestCase):
         path.write_text(yaml.safe_dump(config, sort_keys=False))
         result = self.run_plan()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unique", result.stdout + result.stderr)
+        self.assertIn("duplicate", result.stdout + result.stderr)
 
     def test_source_sha_must_be_immutable(self) -> None:
         result = subprocess.run(

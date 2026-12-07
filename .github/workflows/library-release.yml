@@ -1,184 +1,49 @@
-name: protected library signed release
+name: protected library release
 on:
   workflow_dispatch:
     inputs:
-      version: {required: true, type: string, description: SemVer such as 1.0.0}
+      version: {required: true, type: string, description: SemVer selected by release-please}
       expected_source_sha: {required: true, type: string, description: Full reviewed main commit SHA}
-      update_major: {type: boolean, default: false}
 permissions: {contents: read}
 concurrency: {group: "hiroba-library-release-${{ github.repository }}", cancel-in-progress: false}
 jobs:
-  budget:
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    environment: release
-    permissions: {contents: read, actions: read}
-    outputs: {deadline: "${{ steps.budget.outputs.deadline }}"}
-    steps:
-      - id: clock
-        env: {GH_TOKEN: "${{ github.token }}"}
-        run: |
-          started_at=$(date +%s)
-          run_started_at=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" --jq .run_started_at)
-          run_started=$(date -d "$run_started_at" +%s)
-          (( started_at >= run_started )) || exit 1
-          echo "started-at=$started_at" >> "$GITHUB_OUTPUT"
-          echo "protected-wait-or-queue=$(( started_at - run_started ))" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
-      - id: budget
-        run: |
-          result=$(python3 .hiroba/workflows/scripts/release-budget.py init --state budget/state.json \
-            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" --source-sha "${{ inputs.expected_source_sha }}" \
-            --workflow-sha "${{ job.workflow_sha }}" --started-at "${{ steps.clock.outputs.started-at }}" --stages finalize,result \
-            --pre-start-protected-wait-seconds "${{ steps.clock.outputs.protected-wait-or-queue }}")
-          echo "deadline=$(jq -r .deadlineEpoch <<< "$result")" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: {name: "library-release-budget-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap", path: budget/state.json, if-no-files-found: error}
-  watchdog:
-    needs: [budget]
+  release:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions: {contents: read, actions: read}
+    environment: release
+    permissions: {contents: write}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with: {name: "library-release-budget-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap", path: budget}
-      - id: watch
-        continue-on-error: true
-        env: {GH_TOKEN: "${{ github.token }}"}
-        run: python3 .hiroba/workflows/scripts/release-budget.py watch --state budget/state.json --repository "${{ github.repository }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" --required-job release --ignored-job watchdog --ignored-job result --output budget/terminal.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with: {name: "library-release-budget-${{ github.run_id }}-${{ github.run_attempt }}-terminal", path: budget/terminal.json, if-no-files-found: error}
-      - run: '[[ "${{ steps.watch.outcome }}" == success ]]'
-  release:
-    needs: [budget]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions: {contents: write, id-token: write, actions: read}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with: {name: "library-release-budget-${{ github.run_id }}-${{ github.run_attempt }}-bootstrap", path: budget}
-      - id: budget-begin
-        run: python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" --source-sha "${{ inputs.expected_source_sha }}" --workflow-sha "${{ job.workflow_sha }}" --stage finalize --reservation-seconds 300
-      - id: app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
-        with: {app-id: "${{ vars.HIROBA_RELEASE_APP_ID }}", private-key: "${{ secrets.HIROBA_RELEASE_PRIVATE_KEY }}", owner: 7K-Hiroba}
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: {path: consumer, ref: main, fetch-depth: 0, token: "${{ steps.app.outputs.token }}"}
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
-        with: {go-version: "1.27.0", cache: false}
-      - name: Verify approved main and required checks
-        id: preflight
-        env: {GH_TOKEN: "${{ steps.app.outputs.token }}", VERSION: "${{ inputs.version }}", EXPECTED_SOURCE_SHA: "${{ inputs.expected_source_sha }}"}
-        run: |
-          set -euo pipefail
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
-          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 2
-          [[ "$GITHUB_SHA" == "$EXPECTED_SOURCE_SHA" ]] || { echo "workflow run SHA is not the approved R" >&2; exit 1; }
-          [[ "$(git -C consumer branch --show-current)" == main ]] || exit 2
-          sha=$(git -C consumer rev-parse HEAD)
-          [[ "$sha" == "$EXPECTED_SOURCE_SHA" ]] || { echo "checked-out main is not the approved R" >&2; exit 1; }
-          remote=$(git -C consumer ls-remote origin refs/heads/main | awk 'NR == 1 {print $1}')
-          [[ "$remote" == "$EXPECTED_SOURCE_SHA" ]] || { echo "remote main is not the approved R" >&2; exit 1; }
-          if git -C consumer rev-parse "refs/tags/v$VERSION" >/dev/null 2>&1; then echo "tag already exists" >&2; exit 2; fi
-          python3 .hiroba/workflows/scripts/release-budget.py exec --state budget/state.json --reservation-seconds 30 -- \
-            gh api "repos/7K-Hiroba/workflows/commits/$sha/check-runs" --paginate --jq '.check_runs[] | {name,status,conclusion}' > candidate-checks.ndjson
-          python3 .hiroba/workflows/scripts/check-required-checks.py --input candidate-checks.ndjson --required library-ci-result --required scaffold-ci-result
-          jq -r '.["."]' consumer/.release-please-manifest.json | grep -Fx "$VERSION"
-          grep -q "## \[$VERSION\]" consumer/CHANGELOG.md
-          echo "SOURCE_SHA=$sha" >> "$GITHUB_ENV"
-      - name: Install pinned gitsign
-        run: python3 .hiroba/workflows/scripts/release-budget.py exec --state budget/state.json --reservation-seconds 60 -- go install github.com/sigstore/gitsign@v0.18.0
-      - name: Verify exact library signer OIDC before tag mutation
-        id: identity
-        env:
-          WORKFLOW_SHA: "${{ job.workflow_sha }}"
-          WORKFLOW_PATH: "${{ job.workflow_file_path }}"
-          EXPECTED_PUBLISHER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/library-release\\.yml@${{ job.workflow_sha }}$"
-        run: |
-          python3 .hiroba/workflows/scripts/check-publisher-identity.py --producer-repository 7K-Hiroba/workflows \
-            --source-repository "${{ github.repository }}" --workflow-sha "$WORKFLOW_SHA" --workflow-path "$WORKFLOW_PATH" \
-            --expected-publisher "$EXPECTED_PUBLISHER"
-      - name: Create and verify signed version tag
-        id: sign
+        with: {ref: "${{ inputs.expected_source_sha }}", fetch-depth: 0}
+      - name: Verify the selected immutable source
         env:
           VERSION: "${{ inputs.version }}"
           EXPECTED_SOURCE_SHA: "${{ inputs.expected_source_sha }}"
-          GH_TOKEN: "${{ steps.app.outputs.token }}"
-          EXPECTED_TAG_SIGNER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/library-release\\.yml@${{ job.workflow_sha }}$"
         run: |
           set -euo pipefail
-          guard=(python3 .hiroba/workflows/scripts/release-budget.py exec --state budget/state.json --reservation-seconds 60 --)
-          [[ "$SOURCE_SHA" == "$EXPECTED_SOURCE_SHA" ]] || { echo "validated source is not the approved R" >&2; exit 1; }
-          [[ "$(git -C consumer rev-parse HEAD)" == "$EXPECTED_SOURCE_SHA" ]] || { echo "checkout moved before signing" >&2; exit 1; }
-          remote=$(git -C consumer ls-remote origin refs/heads/main | awk 'NR == 1 {print $1}')
-          [[ "$remote" == "$EXPECTED_SOURCE_SHA" ]] || { echo "remote main moved before signing" >&2; exit 1; }
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_SHA" == "$EXPECTED_SOURCE_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_SOURCE_SHA" ]]
+          remote=$(git ls-remote origin refs/heads/main | awk 'NR == 1 {print $1}')
+          [[ "$remote" == "$EXPECTED_SOURCE_SHA" ]]
+          jq -r '.["."]' .release-please-manifest.json | grep -Fx "$VERSION"
+          grep -q "## \[$VERSION\]" CHANGELOG.md
           tag="v$VERSION"
-          git -C consumer config user.name "hiroba-release[bot]"
-          git -C consumer config user.email "hiroba-release[bot]@users.noreply.github.com"
-          git -C consumer config gpg.format x509
-          git -C consumer config gpg.x509.program gitsign
-          git -C consumer config gitsign.tokenProvider github-actions
-          "${guard[@]}" git -C consumer tag -s -a "$tag" -m "Hiroba workflows $tag" "$SOURCE_SHA"
-          # shellcheck disable=SC2016 # the guarded child receives the tag by argv
-          "${guard[@]}" bash -euo pipefail -c 'cd consumer && gitsign verify-tag --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp "$EXPECTED_TAG_SIGNER" "$1"' _ "$tag"
-          "${guard[@]}" git -C consumer push origin "$tag"
-          # shellcheck disable=SC2016 # the guarded child receives the tag by argv
-          "${guard[@]}" bash -euo pipefail -c 'cd consumer && gh release create "$1" --title "Hiroba workflows $1" --notes "Reviewed, QA-verified immutable workflow release. Consumers pin to $(git rev-parse "$1^{commit}")."' _ "$tag"
-      - name: Optionally move signed documentation-only major alias
-        if: inputs.update_major
-        id: major
+          existing=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk 'END {print $1}')
+          if [[ -n "$existing" && "$existing" != "$EXPECTED_SOURCE_SHA" ]]; then
+            echo "tag $tag already points at another source" >&2
+            exit 1
+          fi
+      - name: Create the ordinary GitHub Release once
         env:
+          GH_TOKEN: "${{ github.token }}"
           VERSION: "${{ inputs.version }}"
-          EXPECTED_TAG_SIGNER: "^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/library-release\\.yml@${{ job.workflow_sha }}$"
+          EXPECTED_SOURCE_SHA: "${{ inputs.expected_source_sha }}"
         run: |
           set -euo pipefail
-          guard=(python3 .hiroba/workflows/scripts/release-budget.py exec --state budget/state.json --reservation-seconds 60 --)
-          major="v${VERSION%%.*}"
-          "${guard[@]}" git -C consumer tag -s -f -a "$major" -m "Hiroba workflows $major documentation alias" "$SOURCE_SHA"
-          # shellcheck disable=SC2016 # the guarded child receives the alias by argv
-          "${guard[@]}" bash -euo pipefail -c 'cd consumer && gitsign verify-tag --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp "$EXPECTED_TAG_SIGNER" "$1"' _ "$major"
-          "${guard[@]}" git -C consumer push -f origin "refs/tags/$major"
-      - id: budget-finish
-        if: always()
-        env: {PREFLIGHT: "${{ steps.preflight.outcome }}", IDENTITY: "${{ steps.identity.outcome }}", SIGN: "${{ steps.sign.outcome }}", MAJOR: "${{ steps.major.outcome }}", UPDATE_MAJOR: "${{ inputs.update_major }}"}
-        run: |
-          status=failed
-          if [[ "$PREFLIGHT" == success && "$IDENTITY" == success && "$SIGN" == success && ( "$UPDATE_MAJOR" != true || "$MAJOR" == success ) ]]; then status=passed; fi
-          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage finalize --status "$status" --output budget/finalize.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with: {name: "library-release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-finalize", path: budget, if-no-files-found: error}
-  result:
-    if: always()
-    needs: [budget, watchdog, release]
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    permissions: {contents: read}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with: {name: "library-release-budget-${{ github.run_id }}-${{ github.run_attempt }}-stage-finalize", path: budget}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with: {name: "library-release-budget-${{ github.run_id }}-${{ github.run_attempt }}-terminal", path: terminal}
-      - id: budget-begin
-        if: always()
-        run: python3 .hiroba/workflows/scripts/release-budget.py begin --state budget/state.json --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" --source-sha "${{ inputs.expected_source_sha }}" --workflow-sha "${{ job.workflow_sha }}" --stage result --reservation-seconds 60
-      - id: budget-finish
-        if: always()
-        run: |
-          status=failed
-          [[ "${{ needs.release.result }}" != success || "${{ needs.watchdog.result }}" != success ]] || status=passed
-          python3 .hiroba/workflows/scripts/release-budget.py finish --state budget/state.json --stage result --status "$status" --output budget/result.json
-      - id: validate
-        if: always()
-        run: python3 .hiroba/workflows/scripts/release-budget.py validate --ledger-dir budget --terminal terminal/terminal.json --expected-stage finalize --expected-stage result
-      - run: |
-          [[ "${{ needs.release.result }}" == success && "${{ needs.watchdog.result }}" == success ]]
-          [[ "${{ steps.budget-begin.outcome }}" == success && "${{ steps.budget-finish.outcome }}" == success && "${{ steps.validate.outcome }}" == success ]]
+          tag="v$VERSION"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$EXPECTED_SOURCE_SHA" --title "Hiroba workflows $tag" \
+              --notes "Reviewed immutable source $EXPECTED_SOURCE_SHA. Consumers pin to the full commit SHA."
+          fi

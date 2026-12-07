@@ -89,7 +89,7 @@ def verify_generation_provenance(
     if scope == "producer-test-fixture":
         if not is_producer_fixture_root(root) or "workflowSha" in generator:
             raise ValueError("producer-test-fixture provenance scope is confined to workflows/tests/fixtures")
-    elif scope == "external-consumer":
+    elif scope == "consumer":
         if not re.fullmatch(r"[0-9a-f]{40}", workflow_sha) or generator.get("workflowSha") != workflow_sha:
             raise ValueError("external chart provenance workflowSha must equal the exact producer workflow SHA")
     else:

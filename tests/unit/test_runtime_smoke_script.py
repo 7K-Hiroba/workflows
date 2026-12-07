@@ -112,7 +112,7 @@ class RuntimeSmokeScriptTests(unittest.TestCase):
     def test_helm_release_names_use_bounded_identity(self) -> None:
         text = SCRIPT.read_text()
         self.assertIn("from lib.names import bounded_resource_name", text)
-        self.assertEqual(text.count('helm upgrade --install "$RELEASE_NAME"'), 2)
+        self.assertEqual(text.count('helm upgrade --install "$RELEASE_NAME"'), 1)
         self.assertNotIn('helm upgrade --install "$APP"', text)
 
     def test_rejects_real_environment_profiles_before_cluster_creation(self) -> None:
@@ -122,20 +122,16 @@ class RuntimeSmokeScriptTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("profile=ci", result.stdout + result.stderr)
 
-    def test_oci_mode_requires_exact_app_and_suite_digests(self) -> None:
+    def test_oci_mode_and_custom_release_verifier_are_removed(self) -> None:
         result = self.run_script("--mode", "oci", "--profile", "ci")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("digest", (result.stdout + result.stderr).lower())
-
-    def test_oci_mode_uses_common_fully_bound_release_verifier(self) -> None:
+        self.assertIn("local ephemeral CI", result.stdout + result.stderr)
         text = SCRIPT.read_text()
-        self.assertIn('"$LIBRARY/scripts/verify-release.sh"', text)
-        self.assertIn('REQUIRED_LANES="$required"', text)
-        self.assertIn('WORKFLOW_SHA="$WORKFLOW_SHA"', text)
-        self.assertIn('ARTIFACT_REPOSITORY="$repository"', text)
-        self.assertNotIn("cosign verify-attestation", text)
+        self.assertNotIn("verify-release.sh", text)
+        self.assertNotIn("EXPECTED_PUBLISHER", text)
         workflow = (ROOT / ".github/workflows/test-runtime-smoke.yml").read_text()
-        self.assertIn('WORKFLOW_SHA: "${{ job.workflow_sha }}"', workflow)
+        self.assertNotIn("cosign", workflow)
+        self.assertNotIn("app-ref", workflow)
 
     def test_runtime_and_browser_evidence_are_source_bound(self) -> None:
         runtime = SCRIPT.read_text()

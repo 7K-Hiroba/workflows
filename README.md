@@ -1,10 +1,10 @@
 # Hiroba workflows
 
-Immutable reusable CI/CD, trusted OCI publishing, observability, plugin compatibility, and Argo runtime-smoke workflows for 7K-Hiroba community applications.
+Immutable reusable CI and minimal signed OCI publishing for 7K-Hiroba community applications.
 
 ## Consumer rule
 
-External consumers call workflows only by a full 40-character commit SHA with a human-readable version comment. `@v1`, `@main`, short SHAs, and release branches are forbidden. The `v1` tag is documentation-only.
+External consumers call workflows only by a full 40-character commit SHA with a human-readable version comment. Mutable branches, version tags, and short SHAs are forbidden.
 
 ```yaml
 jobs:
@@ -13,22 +13,21 @@ jobs:
     with: {root: .}
 ```
 
-The CLI scaffold renderer resolves the approved tagged commit; users never select a mutable alias. Every third-party action is also full-SHA pinned and covered by Renovate review.
+Every third-party action is also full-SHA pinned and covered by Renovate review.
 
 ## Lanes
 
 - Typed package validation and kind/kro, CEL admission, and platform-app tests.
-- Public-SDK Go and UI extension CI; UI remotes are complete OCI directory artifacts, never GitHub Release assets.
-- Independent chart-testing lint/kind install, opt-in same-release previous→current package upgrades with ordered evidence, and OCI Helm publication with an admin-gated repair path. See `docs/chart-testing.md`.
-- Required app-config-v2 stack/non-stack archetypes; classified stacks run central-pin, exact-cache, one-fresh-kind-cluster install plus same-cluster upgrade with source-bound evidence. See `docs/stack-testing.md`.
-- Canonical observability generation, fail-on-diff, gcx dashboard lint, Alloy fmt/validate, and reviewed fixture-derived promtool tests.
-- Stable/previous backend compat and real stable-host browser slot tests; nightly immutable-resolved edge runs.
-- One signed target-scoped Argo suite for ephemeral CI and later policy-gated environment verification. Only kind-based `ci` executes here.
-- Digest-based cosign signatures with pre-mutation exact-SHA OIDC preflight, registry SLSA v1 provenance, release-linked signed test evidence, signed indexes, and protected finalization.
-- One 30-minute active-execution ceiling per release run, with stage checkpoints, remaining-deadline process guards, read-only watchdog evidence, and no automatic retries. Only the declared protected approval wait is excluded.
+- Public-SDK Go and UI extension CI; UI remotes are OCI directory artifacts, never GitHub Release assets.
+- Independent chart lint/kind install and opt-in previous→current package upgrades. See `docs/chart-testing.md`.
+- Required app-config-v2 `stack|non-stack` archetypes and ordinary stack lifecycle CI. See `docs/stack-testing.md`.
+- Canonical observability generation and fail-on-diff checks.
+- Stable/previous backend compatibility and browser slot tests.
+- Local, ephemeral kind-based Argo runtime smoke only.
+- Aggregate native release-please PRs, parallel canonical OCI builds, digest-based keyless cosign signatures, native SLSA provenance, and one release-environment gate.
 
-See `docs/architecture.md`, `docs/consumer-guide.md`, `docs/chart-testing.md`, `docs/stack-testing.md`, `docs/external-consumer-contract.md`, and `docs/trusted-publishing.md`. The `scaffold/` tree is CI-only and is never a trusted source or production application.
+See `docs/architecture.md`, `docs/consumer-guide.md`, `docs/artifact-contract.md`, and `docs/trusted-publishing.md` for the short release sequence and security boundary. The `scaffold/` tree is CI-only and is never a trusted source or production application.
 
 ## Release status
 
-No tag or GitHub Release is created by repository setup. `v1.0.0` requires review, QA, complete CI evidence, and explicit admin approval. GHCR rehearsal is a separate approval gate.
+Repository setup creates no tag, GitHub Release, OCI artifact, deployment, or admission state. Every actual publication requires its ordinary release-environment approval and separate owner authorization.

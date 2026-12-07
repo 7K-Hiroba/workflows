@@ -70,12 +70,12 @@ esac
             "--source-sha", "b" * 40, "--output", str(self.root / "artifact.json"), *extra,
         ], env=self.env, text=True, capture_output=True, check=False)
 
-    def test_new_artifact_pushes_and_records_digest_without_channel_move(self) -> None:
-        result = self.run_publish("--channel", "stable")
+    def test_new_artifact_pushes_and_records_digest(self) -> None:
+        result = self.run_publish()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         artifact = json.loads((self.root / "artifact.json").read_text())
         self.assertEqual(artifact["digest"], DIGEST)
-        self.assertEqual(artifact["signature"]["verified"], False)
+        self.assertEqual(artifact["sourceSha"], "b" * 40)
         calls = self.log.read_text()
         self.assertIn("oras push", calls)
         self.assertIn("oras pull --output", calls)
@@ -105,20 +105,6 @@ esac
     def test_rejects_latest(self) -> None:
         result = self.run_publish("--tag", "latest")
         self.assertNotEqual(result.returncode, 0)
-
-    def test_index_file_uses_raw_yaml_layer(self) -> None:
-        source = self.root / "index"
-        source.mkdir()
-        (source / "catalog.yaml").write_text("packages: []\n")
-        self.env["SOURCE_DIR"] = str(source)
-        result = subprocess.run([
-            "bash", str(SCRIPT), "--source", str(source), "--file", "catalog.yaml", "--repository", "ghcr.io/7k-hiroba/app/catalog/index",
-            "--tag", "a" * 40, "--artifact-type", "application/vnd.inari.catalog.index.v1+yaml", "--source-sha", "a" * 40,
-            "--output", str(self.root / "index.json"),
-        ], env=self.env, text=True, capture_output=True, check=False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("catalog.yaml:text/yaml", self.log.read_text())
-
 
 if __name__ == "__main__":
     unittest.main()

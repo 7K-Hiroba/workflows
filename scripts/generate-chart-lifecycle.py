@@ -100,8 +100,8 @@ def generate_outputs(
         scope = "producer-test-fixture"
     else:
         if not SHA_RE.fullmatch(workflow_sha):
-            raise ValueError("external consumer generation requires a full immutable workflow SHA")
-        scope = "external-consumer"
+            raise ValueError("consumer generation requires a full immutable workflow SHA")
+        scope = "consumer"
     pins = json.loads(pins_path.read_text(encoding="utf-8"))
     expected = pins["tools"]["helm"]
     expected_version = str(expected["version"])
@@ -151,7 +151,7 @@ def generate_outputs(
         "archiveCanonicalization": CANONICALIZATION_ALGORITHM,
         "command": "scripts/generate-chart-lifecycle.py --root <consumer> --chart <chart> --workflow-sha <immutable-R>",
     }
-    if scope == "external-consumer":
+    if scope == "consumer":
         generator["workflowSha"] = workflow_sha
     provenance = {
         "schema": PROVENANCE_SCHEMA,

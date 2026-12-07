@@ -55,7 +55,7 @@ PYTHON=.venv/bin/python HELM=<checksum-verified-pinned-helm> \
   tests/fixtures/non-plugin-runtime/tests/chart-lifecycle/hiroba-nonplugin-smoke/generate.sh
 ```
 
-External consumer generation also requires `--workflow-sha <full-new-R>`, recorded as `generator.workflowSha` with `external-consumer` scope. Only real `7K-Hiroba/workflows/tests/fixtures` checkouts may use `producer-test-fixture` scope and omit that otherwise self-referential containing SHA; external repositories cannot claim the exemption. The manifest records the pinned Helm/archive identity, deterministic algorithm, confined source paths, actual versions, filenames, and exact SHA-256 digests. CI preflight and the complete inventory independently verify those identities and bytes. The lane's `sourceSha` binds files to the actual reviewed checkout or PR merge tree; provenance never substitutes a generated identity for source or PR-head identity.
+Canonical generation requires `--workflow-sha <full-producer-SHA>` so the provenance identifies the reviewed generator. Real `7K-Hiroba/workflows/tests/fixtures` checkouts may use the confined `--producer-fixture` mode to avoid a self-referential containing SHA. The manifest records the pinned Helm/archive identity, deterministic algorithm, confined source paths, actual versions, filenames, and exact SHA-256 digests. CI checks those identities and bytes without committing generated changes. The lane's `sourceSha` binds files to the actual reviewed checkout or PR merge tree; provenance never substitutes a generated identity for source or PR-head identity.
 
 ## Ordered shared lifecycle
 
@@ -85,7 +85,7 @@ The required phase-aware script runs after both Helm phases and must perform tar
 
 The CI-only non-plugin assertions check previous/current ConfigMap content, current Deployment availability, package digest identity, and stable Service UID. They do not reproduce application functional E2E.
 
-## Evidence and signed releases
+## Evidence and publication boundary
 
 Each opted chart emits `chart-lifecycle-<chart-name>` in `chart-lifecycle-evidence-<chart-name>`. It records exact package versions/digests, ordered phase status/convergence/assertions/revisions/durations, release/namespace/cluster identity, create/delete counts, cleanup, and run timing.
 
@@ -101,7 +101,9 @@ functionalE2E: false
 deployedReadiness: not-tested
 ```
 
-Coordinated releases download the actual per-chart artifacts and do not invoke a second coordinated chart test. Standalone chart release/repair derives the requirement from selected tagged source, runs its conditional lane, and downloads the same artifact. Missing, failed, reordered, incomplete, duplicate, wrong-source, wrong-producer, same-content, or tampered evidence fails predicate construction and independent verification. Existing install-only releases retain their existing `chart` lane with no new requirement. All lifecycle execution is subject to the job backstop and the run's remaining active-execution deadline.
+These artifacts are ordinary chart PR-CI outputs reviewed through the reusable result job and repository branch protection. Missing, failed, reordered, incomplete, duplicate, wrong-source, same-content, or tampered evidence fails that CI lane, which has only its native job timeout. Install-only charts retain their existing chart CI lane.
+
+Release publication does not reconstruct a conditional lifecycle lane or sign a bespoke test predicate. When a selected chart is published, the minimal release workflow signs its immutable OCI digest with cosign and attaches native SLSA provenance. Independent admission must verify that exact digest, signature, provenance, and its own environment policy; chart CI evidence alone is not admission or deployed-readiness proof.
 
 ## Verification and limits
 

@@ -113,11 +113,6 @@ esac
             "--tag", "1.0.0", "--source-sha", "a" * 40, "--output", str(self.root / "artifact.json"), *extra,
         ], env=self.env, text=True, capture_output=True, check=False)
 
-    def test_edge_channel_is_recorded_only_when_requested(self) -> None:
-        result = self.publish("--channel", "edge")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(json.loads((self.root / "artifact.json").read_text())["channel"], "edge")
-
     def test_always_builds_and_pushes_missing_candidate(self) -> None:
         result = self.publish()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -16,7 +16,7 @@ jobs:
     with: {root: scaffold}
   runtime:
     uses: $/.github/workflows/test-runtime-smoke.yml
-    with: {root: scaffold, mode: local, profile: ci}
+    with: {root: scaffold}
   notify:
     if: needs.compat.outputs.status == 'failure'
     needs: [compat]

@@ -4,7 +4,6 @@ on:
     inputs:
       root: {type: string, default: .}
       source-sha: {type: string, default: ""}
-      budget-deadline: {type: string, default: ""}
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
 permissions: {contents: read}
@@ -67,7 +66,7 @@ jobs:
         env:
           WORKFLOW_SHA: "${{ job.workflow_sha }}"
           HIROBA_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
-        run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 600 -- .hiroba/workflows/scripts/run-stack-lifecycle.sh --root "consumer/${{ inputs.root }}"
+        run: .hiroba/workflows/scripts/run-stack-lifecycle.sh --root "consumer/${{ inputs.root }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

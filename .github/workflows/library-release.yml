@@ -4,6 +4,7 @@ on:
     inputs:
       version: {required: true, type: string, description: SemVer selected by release-please}
       expected_source_sha: {required: true, type: string, description: Full reviewed main commit SHA}
+      update_major: {type: boolean, default: false}
 permissions: {contents: read}
 concurrency: {group: "hiroba-library-release-${{ github.repository }}", cancel-in-progress: false}
 jobs:
@@ -11,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
-    permissions: {contents: write}
+    permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: {ref: "${{ inputs.expected_source_sha }}", fetch-depth: 0}
@@ -19,8 +20,10 @@ jobs:
         env:
           VERSION: "${{ inputs.version }}"
           EXPECTED_SOURCE_SHA: "${{ inputs.expected_source_sha }}"
+          UPDATE_MAJOR: "${{ inputs.update_major }}"
         run: |
           set -euo pipefail
+          [[ "$UPDATE_MAJOR" == false ]]
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$GITHUB_SHA" == "$EXPECTED_SOURCE_SHA" ]]
@@ -35,9 +38,28 @@ jobs:
             echo "tag $tag already points at another source" >&2
             exit 1
           fi
+      - id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        with:
+          app-id: "${{ vars.HIROBA_RELEASE_APP_ID }}"
+          private-key: "${{ secrets.HIROBA_RELEASE_PRIVATE_KEY }}"
+          owner: "${{ github.repository_owner }}"
+          repositories: "${{ github.event.repository.name }}"
+          permission-contents: write
+      - name: Verify the exact App and installation
+        id: app-contract
+        env:
+          APP_ID: "${{ vars.HIROBA_RELEASE_APP_ID }}"
+          APP_SLUG: "${{ steps.app.outputs.app-slug }}"
+          INSTALLATION_ID: "${{ steps.app.outputs.installation-id }}"
+        run: |
+          set -euo pipefail
+          [[ "$APP_ID" == 5765894 ]]
+          [[ "$APP_SLUG" == 7k-hiroba-release-automation ]]
+          [[ "$INSTALLATION_ID" == 182107532 ]]
       - name: Create the ordinary GitHub Release once
         env:
-          GH_TOKEN: "${{ github.token }}"
+          GH_TOKEN: "${{ steps.app.outputs.token }}"
           VERSION: "${{ inputs.version }}"
           EXPECTED_SOURCE_SHA: "${{ inputs.expected_source_sha }}"
         run: |

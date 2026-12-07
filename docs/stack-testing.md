@@ -17,7 +17,7 @@ This classification is independent of repository type and component presence. A 
 - A stack suite covers every chart and kro-rgd component, with no silent omissions. Platform-app, policy, manifests, extension, UI, observability, compatibility, and runtime-smoke components retain their existing independent lanes.
 - `fixtureOnly: true` is allowed only with `covers: []`. It is CI-only, has no release component, and is not reviewed/official application runtime evidence.
 
-The community registry intentionally remains an identity/ownership registry. It cannot validate a source SHA offline and does not carry archetype or test predicates. App config, workflow validation/discovery, release evidence, and exact-head onboarding checks are the enforceable path.
+The community registry intentionally remains an identity/ownership registry. It cannot validate a source SHA offline and does not carry archetype or test predicates. App config, workflow validation/discovery, ordinary CI evidence, and exact-head onboarding checks are the enforceable path.
 
 ## Suite declaration
 
@@ -47,7 +47,7 @@ The installer caches only immutable downloaded tool/archive content under a key 
 
 ## Lifecycle and diagnostics
 
-`test-stack.yml` validates before setup, creates one unique kind cluster, installs only declared profiles, runs install and then upgrade against that same cluster, and emits evidence on both success and failure. Setup/readiness and phases are bounded. The job has a 30-minute backstop and its runner also receives the coordinated release's remaining-deadline process guard; neither is a fresh allowance. Failure collects consumer and generic diagnostics; every exit stops port-forwards and attempts cluster deletion.
+`test-stack.yml` validates before setup, creates one unique kind cluster, installs only declared profiles, runs install and then upgrade against that same cluster, and emits evidence on both success and failure. Setup/readiness and phases are bounded by the ordinary CI job's native 30-minute timeout. Failure collects consumer and generic diagnostics; every exit stops port-forwards and attempts cluster deletion.
 
 Covered charts still run lint/schema/locked-dependency/render checks but skip duplicate kind installation. Covered KRO packages skip the separate package kind matrix. Argo runtime smoke remains a separate suite and fresh cluster; it never shares stack state.
 
@@ -55,15 +55,15 @@ Covered charts still run lint/schema/locked-dependency/render checks but skip du
 
 `stack-lifecycle-evidence` contains the actual lane result and phase results, source/workflow SHAs, run ID/attempt, covered components, pin/cache identity and hit state, fresh/create/delete/cleanup fields, per-phase and total durations, and timestamps. It explicitly records `functionalE2E: false` and `deployedReadiness: not-tested`.
 
-For a pull-request caller that leaves `source-sha` empty, the check's `head_sha` remains associated with the reviewed PR head while Actions checks out the exact merge tree. The artifact's `sourceSha` (and a nested reusable call's `workflowSha`) records that tested merge tree, not a different or unreviewed change. Record both identities when presenting PR evidence. Release and repair callers pass their exact release/tag source explicitly, so signed evidence remains bound to the published commit.
+For a pull-request caller that leaves `source-sha` empty, the check's `head_sha` remains associated with the reviewed PR head while Actions checks out the exact merge tree. The artifact's `sourceSha` (and a nested reusable call's `workflowSha`) records that tested merge tree, not a different or unreviewed change. Record both identities when presenting ordinary PR-CI evidence.
 
-Release planning adds `stack-lifecycle` to required signed evidence for every classified stack being published. Release and standalone chart repair consume the actual artifact; they never fabricate a passing lane. Missing, failed, wrong-SHA, incomplete, multi-cluster, reused, or same-content upgrade evidence fails closed.
+The reusable result job and repository branch protection gate this CI evidence. Missing, failed, wrong-SHA, incomplete, multi-cluster, reused, or same-content upgrade evidence fails the ordinary PR lane. Release publication does not consume this artifact or convert it into a signed release-lifecycle predicate. Independent admission must verify the published OCI digest, cosign signature, native SLSA provenance, and its own environment policy; the CI artifact does not prove admission or deployed readiness.
 
 For rollout, record a cold cache-miss run and a same-source warm cache-hit run with run IDs/attempts. Compare setup, install, upgrade, cleanup, and total durations against the previous consumer baseline. A cache hit is a timing measurement, never evidence of cluster reuse.
 
 ## Ownership and rollout
 
-- workflows owns the archetype/schema, pins, setup helpers, runner, reusable workflow, and release evidence enforcement.
+- workflows owns the archetype/schema, pins, setup helpers, runner, reusable workflow, and CI evidence contract.
 - Stack repositories own their archetype, component coverage, fixtures, phase assertions, and targeted kind-less behavior.
 - Community onboarding requires the exact-head stack result for stack activation; where supported, require the stable result check. Missing technical branch protection uses the existing documented fallback but does not waive evidence.
 - Deployed GitOps, stage/prod verification, and production readiness remain separate approval-gated layers.

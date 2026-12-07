@@ -38,7 +38,7 @@ jobs:
       - name: Compute checksum-verified Helm cache key
         id: tools-key
         run: echo "key=$(.hiroba/workflows/scripts/install-ci-tools.sh --cache-key helm)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tools-cache
         with: {path: .hiroba-cache, key: "hiroba-validate-${{ steps.tools-key.outputs.key }}"}
       - name: Install checksum-verified Helm

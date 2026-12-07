@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from typing import Any
@@ -13,7 +12,6 @@ from lib.paths import relative_path
 from lib.stack_testing import load_stack_plan, validate_app_config
 
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
-DIGEST_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
 LEGACY_COMPONENT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 BRANCH_DELIMITER = "--components--"
 
@@ -209,35 +207,3 @@ def write_if_changed(path: Path, content: str, check: bool, errors: list[str]) -
             errors.append(f"{path.name} is out of date; run the generator without --check")
         return
     path.write_text(content, encoding="utf-8")
-
-
-def release_artifacts(evidence_path: Path) -> tuple[str, dict[str, Any]]:
-    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
-    source_sha = evidence.get("sourceSha", "")
-    artifacts = evidence.get("artifacts")
-    if not SHA_RE.fullmatch(source_sha):
-        raise ValueError("release evidence must contain a full sourceSha")
-    if not isinstance(artifacts, dict):
-        raise ValueError("release evidence artifacts must be a mapping")
-    return source_sha, artifacts
-
-
-def verified_artifact(artifacts: dict[str, Any], key: str, media_type: str, source_sha: str, repository: str | None = None) -> dict[str, Any]:
-    artifact = artifacts.get(key)
-    if not isinstance(artifact, dict):
-        raise ValueError(f"missing release evidence for {key}")
-    if not DIGEST_RE.fullmatch(str(artifact.get("digest", ""))):
-        raise ValueError(f"{key}: invalid or missing OCI digest")
-    if artifact.get("mediaType") != media_type:
-        raise ValueError(f"{key}: unexpected mediaType")
-    if repository is not None and artifact.get("repository", "").lower() != repository.lower():
-        raise ValueError(f"{key}: evidence repository does not match expected repository")
-    if artifact.get("sourceSha") != source_sha:
-        raise ValueError(f"{key}: artifact sourceSha does not match release")
-    if artifact.get("signature", {}).get("verified") is not True:
-        raise ValueError(f"{key}: signature is not verified")
-    if artifact.get("provenance", {}).get("verified") is not True:
-        raise ValueError(f"{key}: SLSA provenance is not verified")
-    if artifact.get("testEvidence", {}).get("status") != "passed":
-        raise ValueError(f"{key}: signed test evidence did not pass")
-    return artifact

@@ -1,5 +1,9 @@
-# Security policy
+# Security
 
-Report suspected workflow supply-chain, signing, admission, or runtime-smoke vulnerabilities privately to `7K-Hiroba/platform-security`. Do not open a public issue containing secrets or exploitable production details.
+Report suspected workflow, signing, or supply-chain vulnerabilities privately to the repository maintainers. Do not open a public issue containing credentials, private keys, or unreleased exploit details.
 
-The library uses full-SHA consumers, CODEOWNERS, protected branch/tag rulesets, protected environments, keyless cosign, SLSA provenance, and signed test evidence. Reusable publishers compare exact OIDC `job_workflow_ref`/`job_workflow_sha` claims against the canonical signer SAN before mutation and signing, then still require independent Sigstore verification. Tokens are never logged. Every release run fails closed at its 30-minute active-execution deadline, without permission expansion or automatic retries. GitHub's native tag UI is not proof of gitsign identity; use the documented verification command.
+Consumers pin full commit SHAs. Normal PR checks, CODEOWNERS, protected branches/tags, and the release environment provide the repository gates. OCI publishers use immutable digests, keyless cosign, and native SLSA provenance. They do not expose or inspect private keys and do not use custom OIDC-token matcher infrastructure.
+
+Independent admission must verify the exact digest, cosign signature, SLSA provenance, and environment policy before deployment. Publication does not assert admission, readiness, or environment verification. GitHub tags/Releases are ordinary immutable objects, not gitsign-signed tags; workflow consumers still pin the reviewed source commit.
+
+Release jobs use native finite timeouts and never rewrite tags or history. CI jobs have contents-read only and no package, OIDC, or attestation write permissions.

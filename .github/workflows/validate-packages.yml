@@ -4,7 +4,6 @@ on:
     inputs:
       root: {type: string, default: .}
       source-sha: {type: string, default: ""}
-      budget-deadline: {type: string, default: ""}
       registry: {type: string, default: ""}
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
@@ -12,7 +11,7 @@ permissions: {contents: read}
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: {path: consumer, ref: "${{ inputs.source-sha }}", fetch-depth: 0, persist-credentials: false}
@@ -35,8 +34,7 @@ jobs:
           set -euo pipefail
           args=(--root "consumer/${{ inputs.root }}")
           if [[ -n "$REGISTRY" ]]; then args+=(--registry "$REGISTRY"); fi
-          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 30 -- \
-            python3 .hiroba/workflows/scripts/validate-repository.py "${args[@]}"
+          python3 .hiroba/workflows/scripts/validate-repository.py "${args[@]}"
       - name: Compute checksum-verified Helm cache key
         id: tools-key
         run: echo "key=$(.hiroba/workflows/scripts/install-ci-tools.sh --cache-key helm)" >> "$GITHUB_OUTPUT"
@@ -46,20 +44,28 @@ jobs:
       - name: Install checksum-verified Helm
         env: {HIROBA_CACHE_HIT: "${{ steps.tools-cache.outputs.cache-hit }}"}
         run: .hiroba/workflows/scripts/install-ci-tools.sh helm
-      - name: Check complete generated-output inventory
+      - name: Check native generated outputs without committing
         env:
           PRODUCER_REPOSITORY: "${{ github.repository }}"
           CONSUMER_ROOT: "${{ inputs.root }}"
         run: |
           set -euo pipefail
+          root="consumer/$CONSUMER_ROOT"
+          python3 .hiroba/workflows/scripts/sync-release-please-config.py --root "$root" --check
+          python3 .hiroba/workflows/scripts/build-indexes.py --root "$root" --check
+          python3 .hiroba/workflows/scripts/render-observability.py --root "$root" --check
           archive="$GITHUB_WORKSPACE/.hiroba-cache/helm-$(jq -r .tools.helm.sha256 .hiroba/workflows/pins/stack-testing.json).archive"
-          args=(--root "consumer/$CONSUMER_ROOT" --check)
-          if [[ "$PRODUCER_REPOSITORY" == 7K-Hiroba/workflows && "$CONSUMER_ROOT" == tests/fixtures/* ]]; then
-            args+=(--producer-fixture)
-          fi
-          python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 60 -- \
-            python3 .hiroba/workflows/scripts/reconcile-release-outputs.py "${args[@]}" \
-            --workflow-sha "${{ job.workflow_sha }}" --helm "${{ runner.temp }}/hiroba-bin/helm" --helm-archive "$archive"
+          while read -r chart; do
+            [[ -n "$chart" ]] || continue
+            if python3 -c 'import sys,yaml; d=yaml.safe_load(open(sys.argv[1])); sys.exit(0 if "generation" in d.get("upgrade", {}) else 1)' "$root/$chart/ci/test.yaml" 2>/dev/null; then
+              args=(--root "$root" --chart "$chart" --check --workflow-sha "${{ job.workflow_sha }}"
+                --helm "${{ runner.temp }}/hiroba-bin/helm" --helm-archive "$archive")
+              if [[ "$PRODUCER_REPOSITORY" == 7K-Hiroba/workflows && "$CONSUMER_ROOT" == tests/fixtures/* ]]; then
+                args+=(--producer-fixture)
+              fi
+              python3 .hiroba/workflows/scripts/generate-chart-lifecycle.py "${args[@]}"
+            fi
+          done < <(python3 .hiroba/workflows/scripts/discover-components.py --root "$root" --all | jq -r '.components[] | select(.kind == "chart") | .path')
   result:
     if: always()
     needs: [validate]

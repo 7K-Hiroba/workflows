@@ -4,26 +4,16 @@ set -euo pipefail
 ROOT=""
 MODE=local
 PROFILE=ci
-APP_REF=""
-SUITE_REF=""
-WORKFLOW_SHA=${WORKFLOW_SHA:-}
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --root) ROOT=$2; shift 2 ;;
     --mode) MODE=$2; shift 2 ;;
     --profile) PROFILE=$2; shift 2 ;;
-    --app-ref) APP_REF=$2; shift 2 ;;
-    --suite-ref) SUITE_REF=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [[ "$PROFILE" == ci ]] || { echo "runtime smoke driver permits only profile=ci; stage/prod belong to the gated environment verifier" >&2; exit 2; }
-[[ "$MODE" == local || "$MODE" == oci ]] || { echo "mode must be local or oci" >&2; exit 2; }
-if [[ "$MODE" == oci ]]; then
-  for ref in "$APP_REF" "$SUITE_REF"; do
-    [[ "$ref" =~ @sha256:[0-9a-fA-F]{64}$ ]] || { echo "OCI mode requires exact app and suite sha256 digest refs" >&2; exit 2; }
-  done
-fi
+[[ "$MODE" == local ]] || { echo "runtime smoke executes only local ephemeral CI; admission and deployment verification are independent" >&2; exit 2; }
 [[ -d "$ROOT" ]] || { echo "--root must be a consumer directory" >&2; exit 2; }
 ROOT=$(cd "$ROOT" && pwd)
 LIBRARY=$(cd "$(dirname "$0")/.." && pwd)
@@ -52,10 +42,6 @@ jq -e --arg profile "$PROFILE" 'first(.components[] | select(.kind == "smoke") |
   echo "profile $PROFILE is not executable for this smoke suite" >&2
   exit 2
 }
-if [[ "$FIXTURE_ONLY" == true && "$MODE" != local ]]; then
-  echo "fixtureOnly smoke suites are local/CI-only and cannot use OCI app verification" >&2
-  exit 2
-fi
 CHART=$(jq -r --arg target "$TARGET" 'first(.components[] | select(.kind == "chart" and .path == $target) | .path) // empty' "$ROOT/evidence-runtime-plan.json")
 case "$ADAPTER" in
   helm)
@@ -77,7 +63,6 @@ export HIROBA_STACK_WORK="$WORK"
 export HIROBA_STACK_CLUSTER="$CLUSTER"
 WORKFLOW_NAME=""
 TARGET_DIGEST=""
-if [[ "$MODE" == oci ]]; then TARGET_DIGEST=${APP_REF#*@}; fi
 finish() {
   rc=$?
   if [[ $rc -ne 0 ]]; then
@@ -109,7 +94,6 @@ finish() {
 trap finish EXIT
 
 create_kind_cluster "$CLUSTER"
-if [[ "$MODE" == local ]]; then
   case "$ADAPTER" in
     helm)
       python3 "$LIBRARY/scripts/prepare-chart.py" --chart "$ROOT/$CHART"
@@ -141,69 +125,6 @@ if [[ "$MODE" == local ]]; then
       fi
       ;;
   esac
-else
-  [[ "$WORKFLOW_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "OCI mode requires the resolved workflow SHA" >&2; exit 2; }
-  [[ "${GITHUB_REPOSITORY:-}" =~ ^[^/]+/[^/]+$ ]] || { echo "OCI mode requires the source repository" >&2; exit 2; }
-  SOURCE_SHA=$(git -C "$ROOT" rev-parse HEAD)
-  if [[ "$ADAPTER" == helm ]]; then
-    APP_NAME=$(jq -r --arg target "$TARGET" 'first(.components[] | select(.kind == "chart" and .path == $target) | .name) // empty' "$ROOT/evidence-runtime-plan.json")
-    APP_VERSION=$(jq -r --arg target "$TARGET" 'first(.components[] | select(.kind == "chart" and .path == $target) | .version) // empty' "$ROOT/evidence-runtime-plan.json")
-    app_workflow_path=.github/workflows/release-chart.yml
-    app_expected_publisher="^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release-chart\\.yml@${WORKFLOW_SHA}$"
-    app_media_type=application/vnd.cncf.helm.chart.v1
-    app_required="validate chart"
-  else
-    APP_NAME=$(jq -r --arg target "$TARGET" 'first(.components[] | select(.kind == "package" and .path == $target) | .name) // empty' "$ROOT/evidence-runtime-plan.json")
-    APP_VERSION=$(jq -r --arg target "$TARGET" 'first(.components[] | select(.kind == "package" and .path == $target) | .version) // empty' "$ROOT/evidence-runtime-plan.json")
-    [[ -n "$APP_NAME" && -n "$APP_VERSION" && -n "$ARTIFACT_PATH" ]] || { echo "OCI manifests smoke requires an artifact-bound package and adapter.artifactPath" >&2; exit 2; }
-    app_workflow_path=.github/workflows/release-oci.yml
-    app_expected_publisher="^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release-oci\\.yml@${WORKFLOW_SHA}$"
-    app_media_type=application/vnd.inari.catalog.package.v1+yaml
-    app_required="validate package"
-  fi
-  APP_RELEASE_COMPONENT=$(jq -r --arg target "$TARGET" 'first(.components[] | select(.path == $target) | (.releaseComponent // .name)) // empty' "$ROOT/evidence-runtime-plan.json")
-  app_release_tag="$APP_RELEASE_COMPONENT-v$APP_VERSION"
-  for ref in "$APP_REF" "$SUITE_REF"; do
-    repository=${ref%@*}
-    if [[ "$ref" == "$APP_REF" ]]; then
-      workflow_path=$app_workflow_path
-      expected_publisher=$app_expected_publisher
-      media_type=$app_media_type
-      required=$app_required
-      release_tag=$app_release_tag
-    else
-      workflow_path=.github/workflows/release-smoke-suite.yml
-      expected_publisher="^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/release-smoke-suite\\.yml@${WORKFLOW_SHA}$"
-      media_type=application/vnd.inari.smoke.suite.v1+yaml
-      required="validate runtime-smoke"
-      release_tag=$(jq -r --arg version "$TARGET_VERSION" 'first(.components[] | select(.kind == "smoke")) | (.releaseComponent // .name) + "-v" + $version' "$ROOT/evidence-runtime-plan.json")
-    fi
-    ARTIFACT_REF="$ref" ARTIFACT_REPOSITORY="$repository" ARTIFACT_DIGEST="${ref#*@}" MEDIA_TYPE="$media_type" \
-      SOURCE_REPOSITORY="$GITHUB_REPOSITORY" SOURCE_SHA="$SOURCE_SHA" WORKFLOW_SHA="$WORKFLOW_SHA" WORKFLOW_PATH="$workflow_path" \
-      REQUIRED_LANES="$required" RELEASE_TAG="$release_tag" EXPECTED_PUBLISHER="$expected_publisher" \
-      "$LIBRARY/scripts/verify-release.sh"
-  done
-  mkdir -p "$WORK/suite"
-  oras pull --plain-http=false --output "$WORK/suite" "$SUITE_REF"
-  SUITE_DIR="$WORK/suite"
-  if [[ "$ADAPTER" == helm ]]; then
-    APP_REPOSITORY=${APP_REF%@*}
-    crane digest "$APP_REPOSITORY:$APP_VERSION" | grep -Fx "${APP_REF#*@}"
-    value_args=()
-    if [[ -f "$SUITE_DIR/values.yaml" ]]; then value_args+=(--values "$SUITE_DIR/values.yaml"); fi
-    helm upgrade --install "$RELEASE_NAME" "oci://$APP_REPOSITORY" --namespace default --version "$APP_VERSION" "${value_args[@]}" --wait --timeout 5m
-    crane digest "$APP_REPOSITORY:$APP_VERSION" | grep -Fx "${APP_REF#*@}"
-  else
-    mkdir -p "$WORK/app"
-    oras pull --plain-http=false --output "$WORK/app" "$APP_REF"
-    ARTIFACT_ROOT=$(python3 -c 'import sys; from pathlib import Path; sys.path.insert(0,sys.argv[2]); from lib.paths import confined_path; print(confined_path(Path(sys.argv[1]), sys.argv[3], "adapter.artifactPath"))' "$WORK/app" "$LIBRARY/scripts" "$ARTIFACT_PATH")
-    if [[ -d "$ARTIFACT_ROOT" ]]; then
-      kubectl apply -R -f "$ARTIFACT_ROOT"
-    else
-      kubectl apply -f "$ARTIFACT_ROOT"
-    fi
-  fi
-fi
 if [[ "$HAS_ADAPTER" == true ]]; then
   while IFS=$'\t' read -r kind name namespace condition; do
     [[ -n "$kind" ]] || continue

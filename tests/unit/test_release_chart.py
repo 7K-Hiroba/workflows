@@ -262,84 +262,9 @@ fi
             self.env["FAKE_DIGEST"] = self.digest
             self.env["CONTENT_DIGEST"] = content_digest
 
-    def run_chart(self, repair: bool = False, channel: str = "") -> subprocess.CompletedProcess[str]:
-        args = ["bash", str(SCRIPT), "--root", str(self.root), "--chart", "example", "--version", "0.1.0", "--repository-base", "ghcr.io/7k-hiroba/app/charts", "--source-sha", "f" * 40, "--output", str(self.root / "artifact.json"), "--channel", channel]
-        if repair:
-            args += ["--repair", "true"]
+    def run_chart(self) -> subprocess.CompletedProcess[str]:
+        args = ["bash", str(SCRIPT), "--root", str(self.root), "--chart", "example", "--version", "0.1.0", "--repository-base", "ghcr.io/7k-hiroba/app/charts", "--source-sha", "f" * 40, "--output", str(self.root / "artifact.json")]
         return subprocess.run(args, env=self.env, text=True, capture_output=True, check=False)
-
-    def run_evidence_step(self, standalone: bool, chart_lifecycle: bool = False) -> subprocess.CompletedProcess[str]:
-        workflow = yaml.safe_load((ROOT / ".github/workflows/release-chart.yml").read_text())
-        step = next(step for step in workflow["jobs"]["publish"]["steps"] if step.get("name") == "Add exact-source chart and stack test results")
-        self.evidence_step = step
-        script = step["run"].replace("${{ inputs.source-sha }}", "a" * 40)
-        env = {
-            **os.environ,
-            "REQUIRED_LANES": "chart chart-lifecycle-example" if chart_lifecycle else "chart stack-lifecycle",
-            "STANDALONE": str(standalone).lower(),
-            "CHART_LIFECYCLE_LANE": "chart-lifecycle-example" if chart_lifecycle else "",
-        }
-        if not standalone:
-            evidence = self.root / "evidence"
-            evidence.mkdir(exist_ok=True)
-            (evidence / "chart.json").write_text(json.dumps({
-                "schema": "inari.lane-result.v1", "lane": "chart", "status": "passed", "sourceSha": "a" * 40,
-            }))
-        return subprocess.run(["bash", "-c", script], cwd=self.root, env=env, text=True, capture_output=True, check=False)
-
-    def test_nonstandalone_chart_publish_uses_aggregated_stack_artifact(self) -> None:
-        evidence = self.root / "evidence"
-        evidence.mkdir()
-        expected = '{"lane":"stack-lifecycle","source":"actual-artifact"}\n'
-        (evidence / "stack-lifecycle.json").write_text(expected)
-        result = self.run_evidence_step(False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.evidence_step["env"].get("STANDALONE"), "${{ inputs.standalone }}")
-        self.assertEqual((evidence / "stack-lifecycle.json").read_text(), expected)
-
-    def test_standalone_chart_publish_copies_stack_artifact(self) -> None:
-        artifact = self.root / "stack-lifecycle-evidence/evidence"
-        artifact.mkdir(parents=True)
-        expected = '{"lane":"stack-lifecycle","source":"standalone-artifact"}\n'
-        (artifact / "stack-lifecycle.json").write_text(expected)
-        result = self.run_evidence_step(True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.root / "evidence/stack-lifecycle.json").read_text(), expected)
-
-    def test_chart_publish_rejects_missing_stack_artifact(self) -> None:
-        for standalone in (False, True):
-            with self.subTest(standalone=standalone):
-                result = self.run_evidence_step(standalone)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("stack-lifecycle", result.stdout + result.stderr)
-                self.assertFalse((self.root / "evidence/artifact-chart-example.json").exists())
-
-    def test_nonstandalone_chart_publish_uses_aggregated_chart_lifecycle_artifact(self) -> None:
-        evidence = self.root / "evidence"
-        evidence.mkdir()
-        expected = '{"lane":"chart-lifecycle-example","source":"actual-artifact"}\n'
-        (evidence / "chart-lifecycle-example.json").write_text(expected)
-        result = self.run_evidence_step(False, chart_lifecycle=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((evidence / "chart-lifecycle-example.json").read_text(), expected)
-
-    def test_standalone_chart_publish_copies_chart_lifecycle_artifact(self) -> None:
-        artifact = self.root / "chart-lifecycle-evidence"
-        artifact.mkdir(parents=True)
-        expected = '{"lane":"chart-lifecycle-example","source":"standalone-artifact"}\n'
-        (artifact / "chart-lifecycle-example.json").write_text(expected)
-        result = self.run_evidence_step(True, chart_lifecycle=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        output = self.root / "evidence/chart-lifecycle-example.json"
-        self.assertTrue(output.exists())
-        self.assertEqual(output.read_text(), expected)
-
-    def test_chart_publish_rejects_missing_chart_lifecycle_artifact(self) -> None:
-        for standalone in (False, True):
-            with self.subTest(standalone=standalone):
-                result = self.run_evidence_step(standalone, chart_lifecycle=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("chart-lifecycle", result.stdout + result.stderr)
 
     def test_pushes_chart_and_records_digest(self) -> None:
         result = self.run_chart()
@@ -402,10 +327,10 @@ fi
         self.assertIn('crane auth login ghcr.io -u "$GHCR_ACTOR" -p "$GHCR_TOKEN"', script)
         self.assertNotIn("crane login ghcr.io", script)
 
-        workflow = yaml.safe_load((ROOT / ".github/workflows/release-chart.yml").read_text())
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
         publish = next(step for step in workflow["jobs"]["publish"]["steps"] if step.get("id") == "publish")
         self.assertEqual(publish["env"]["GHCR_ACTOR"], "${{ github.actor }}")
-        self.assertEqual(publish["env"]["GHCR_TOKEN"], "${{ secrets.GITHUB_TOKEN }}")
+        self.assertEqual(publish["env"]["GHCR_TOKEN"], "${{ github.token }}")
 
     def test_pinned_crane_cli_rejects_legacy_login_offline(self) -> None:
         configured = os.environ.get("HIROBA_CRANE")
@@ -469,14 +394,6 @@ fi
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("helm push", self.log.read_text())
 
-    def test_edge_channel_is_recorded_without_changing_immutable_version(self) -> None:
-        result = self.run_chart(channel="edge")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        artifact = json.loads((self.root / "artifact.json").read_text())
-        self.assertEqual(artifact["channel"], "edge")
-        self.assertEqual(artifact["tag"], "0.1.0")
-        self.assertEqual(artifact["releaseTag"], "example-v0.1.0")
-
     def test_uses_configured_charts_root(self) -> None:
         configured = self.root / "helm/example"
         configured.parent.mkdir()
@@ -494,31 +411,6 @@ fi
         artifact = json.loads((self.root / "artifact.json").read_text())
         self.assertEqual(artifact["releaseTag"], "chart-example-v0.1.0")
 
-    def test_edge_packages_prerelease_in_temporary_chart_without_source_mutation(self) -> None:
-        source_chart = self.chart / "Chart.yaml"
-        original = source_chart.read_bytes()
-        capture = self.root / "packaged-Chart.yaml"
-        self.env["CHART_CAPTURE"] = str(capture)
-        version = "0.2.0-0123456"
-        self.write_layout(package_content=chart_archive(canonical=True, version=version))
-        result = subprocess.run([
-            "bash", str(SCRIPT), "--root", str(self.root), "--chart", "example", "--version", "0.2.0-0123456",
-            "--repository-base", "ghcr.io/7k-hiroba/app/charts", "--source-sha", "f" * 40,
-            "--output", str(self.root / "artifact.json"), "--channel", "edge",
-        ], env=self.env, text=True, capture_output=True, check=False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(source_chart.read_bytes(), original)
-        self.assertIn("version: 0.2.0-0123456", capture.read_text())
-        artifact = json.loads((self.root / "artifact.json").read_text())
-        self.assertEqual(artifact["tag"], "0.2.0-0123456")
-        self.assertEqual(artifact["releaseTag"], "example-v0.2.0-0123456")
-        self.assertIn("example-0.2.0-0123456.tgz", self.log.read_text())
-
-    def test_repair_requires_existing_tag_at_current_source(self) -> None:
-        result = self.run_chart(repair=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("tag", (result.stdout + result.stderr).lower())
-        self.assertFalse(self.state.exists())
 
 
 if __name__ == "__main__":

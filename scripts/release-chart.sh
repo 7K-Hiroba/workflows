@@ -6,8 +6,6 @@ VERSION=""
 REPOSITORY_BASE=""
 SOURCE_SHA=""
 OUTPUT=""
-CHANNEL=""
-REPAIR=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --root) ROOT=$2; shift 2 ;;
@@ -15,17 +13,13 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION=$2; shift 2 ;;
     --repository-base) REPOSITORY_BASE=$2; shift 2 ;;
     --source-sha) SOURCE_SHA=$2; shift 2 ;;
-    --channel) CHANNEL=$2; shift 2 ;;
     --output) OUTPUT=$2; shift 2 ;;
-    --repair) REPAIR=$2; shift 2 ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
 done
 [[ "$CHART" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "invalid chart name" >&2; exit 2; }
 [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]] || { echo "chart version must be SemVer" >&2; exit 2; }
 [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "source SHA must be full 40 characters" >&2; exit 2; }
-[[ -z "$CHANNEL" || "$CHANNEL" == edge ]] || { echo "chart channel may only be edge" >&2; exit 2; }
-[[ "$REPAIR" != true || -z "$CHANNEL" ]] || { echo "chart repair cannot move a channel" >&2; exit 2; }
 CHARTS_ROOT=charts
 LIBRARY=$(cd "$(dirname "$0")/.." && pwd)
 if [[ -f "$ROOT/.hiroba.yaml" ]]; then
@@ -44,16 +38,8 @@ mkdir -p "$WORK/$CHARTS_ROOT"
 cp -R "$CHART_DIR" "$WORK/$CHARTS_ROOT/"
 CHART_DIR="$WORK/$CHARTS_ROOT/$CHART"
 CHART_YAML="$CHART_DIR/Chart.yaml"
-if [[ "$CHANNEL" == edge ]]; then
-  ${HIROBA_PYTHON:-python3} -c 'import sys,yaml; p=sys.argv[1]; data=yaml.safe_load(open(p)); data["version"]=sys.argv[2]; open(p,"w").write(yaml.safe_dump(data, sort_keys=False))' "$CHART_YAML" "$VERSION"
-fi
 ${HIROBA_PYTHON:-python3} -c 'import sys,yaml; data=yaml.safe_load(open(sys.argv[1])); assert data["name"] == sys.argv[2]; assert str(data["version"]) == sys.argv[3]' "$CHART_YAML" "$CHART" "$VERSION"
 TAG="$RELEASE_COMPONENT-v$VERSION"
-if [[ "$REPAIR" == true ]]; then
-  TAG_SHA=$(git -C "$ROOT" rev-parse "refs/tags/$TAG^{commit}" 2>/dev/null) || { echo "repair requires existing tag $TAG" >&2; exit 2; }
-  HEAD_SHA=$(git -C "$ROOT" rev-parse HEAD)
-  [[ "$TAG_SHA" == "$HEAD_SHA" ]] || { echo "repair tag $TAG does not point at current source" >&2; exit 2; }
-fi
 mkdir -p "$WORK/new"
 ${HIROBA_PYTHON:-python3} "$LIBRARY/scripts/prepare-chart.py" --chart "$CHART_DIR"
 find "$CHART_DIR" -type f -exec touch -d '@0' {} +
@@ -152,6 +138,6 @@ PY
 )
 cmp "$PACKAGE" "$CHART_BLOB" || { echo "packaged chart differs for $REPOSITORY@$DIGEST" >&2; exit 1; }
 mkdir -p "$(dirname "$OUTPUT")"
-jq -n --arg repository "$REPOSITORY" --arg digest "$DIGEST" --arg sourceSha "$SOURCE_SHA" --arg tag "$VERSION" --arg releaseTag "$TAG" --arg channel "$CHANNEL" \
-  '{repository:$repository,digest:$digest,ref:($repository+"@"+$digest),mediaType:"application/vnd.cncf.helm.chart.v1",sourceSha:$sourceSha,tag:$tag,releaseTag:$releaseTag,channel:$channel,signature:{verified:false},provenance:{verified:false},testEvidence:{status:"pending"}}' > "$OUTPUT"
+jq -n --arg repository "$REPOSITORY" --arg digest "$DIGEST" --arg sourceSha "$SOURCE_SHA" --arg tag "$VERSION" --arg releaseTag "$TAG" \
+  '{repository:$repository,digest:$digest,ref:($repository+"@"+$digest),mediaType:"application/vnd.cncf.helm.chart.v1",sourceSha:$sourceSha,tag:$tag,releaseTag:$releaseTag}' > "$OUTPUT"
 echo "published or verified chart $REPOSITORY@$DIGEST"

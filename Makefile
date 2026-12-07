@@ -3,7 +3,7 @@ ACTIONLINT ?= $(shell go env GOPATH)/bin/actionlint
 SHA ?=
 OUT ?= /tmp/hiroba-scaffold
 
-.PHONY: setup lint unit test-release-budget test-publisher-identity test-external-contract test-negative test-chart-package test-reconciliation test-required-checks test-release-please test-scaffold test-stack-contract test-chart-contract render-scaffold verify-evidence
+.PHONY: setup lint unit test-negative test-chart-package test-release-please test-scaffold test-stack-contract test-chart-contract render-scaffold
 setup:
 	python3 -m venv .venv
 	.venv/bin/pip install --disable-pip-version-check -r requirements-dev.txt
@@ -18,21 +18,6 @@ lint:
 
 unit:
 	$(PYTHON) -m unittest discover -s tests/unit -p 'test_*.py'
-
-test-release-budget:
-	$(PYTHON) -m unittest tests.unit.test_release_budget
-
-test-publisher-identity:
-	$(PYTHON) -m unittest tests.unit.test_publisher_identity
-
-test-external-contract:
-	$(PYTHON) -m unittest tests.contract.test_external_consumer_contract
-
-test-reconciliation:
-	$(PYTHON) -m unittest tests.unit.test_release_output_reconciliation tests.unit.test_release_pr_reconciliation tests.unit.test_chart_lifecycle_generation tests.unit.test_derive_required_checks
-
-test-required-checks:
-	$(PYTHON) -m unittest tests.unit.test_derive_required_checks tests.unit.test_required_checks
 
 test-release-please:
 	$(PYTHON) -m unittest discover -s tests/contract -p 'test_*.py'
@@ -50,15 +35,12 @@ test-scaffold:
 	$(PYTHON) scripts/render-observability.py --root scaffold --check
 
 test-stack-contract:
-	$(PYTHON) -m unittest tests.unit.test_stack_testing tests.unit.test_stack_lifecycle_script tests.unit.test_stack_evidence
+	$(PYTHON) -m unittest tests.unit.test_stack_testing tests.unit.test_stack_lifecycle_script
 
 test-chart-contract:
-	$(PYTHON) -m unittest tests.unit.test_chart_package tests.unit.test_chart_test_config tests.unit.test_chart_lifecycle_generation tests.unit.test_chart_lifecycle_script tests.unit.test_chart_lifecycle_evidence tests.unit.test_chart_lifecycle_fixtures tests.unit.test_chart_release_evidence
+	$(PYTHON) -m unittest tests.unit.test_chart_package tests.unit.test_chart_test_config tests.unit.test_chart_lifecycle_generation tests.unit.test_chart_lifecycle_script tests.unit.test_chart_lifecycle_fixtures
 
 render-scaffold:
 	@test -n "$(SHA)" || (echo 'SHA is required' >&2; exit 2)
 	scripts/render-scaffold.sh --source scaffold --out "$(OUT)" --sha "$(SHA)"
 	$(PYTHON) scripts/check-workflow-pins.py --root "$(OUT)" --require-rendered
-
-verify-evidence:
-	$(PYTHON) -m unittest tests.unit.test_trusted_evidence tests.unit.test_sign_and_verify tests.unit.test_package_publish tests.unit.test_release_chart tests.unit.test_finalize_release

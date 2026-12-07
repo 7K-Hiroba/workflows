@@ -4,7 +4,6 @@ on:
     inputs:
       root: {type: string, default: .}
       source-sha: {type: string, default: ""}
-      budget-deadline: {type: string, default: ""}
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
 permissions: {contents: read}
@@ -48,19 +47,19 @@ jobs:
         with: {node-version: 24, cache: npm, cache-dependency-path: "${{ needs.plan.outputs.consumer-root }}/${{ needs.plan.outputs.ui-path }}/package-lock.json"}
       - name: Install without lifecycle scripts
         working-directory: consumer/${{ inputs.root }}/${{ needs.plan.outputs.ui-path }}
-        run: python3 "$GITHUB_WORKSPACE/.hiroba/workflows/scripts/release-budget.py" exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 60 -- npm ci --include=dev --ignore-scripts
+        run: npm ci --include=dev --ignore-scripts
       - name: Test
         working-directory: consumer/${{ inputs.root }}/${{ needs.plan.outputs.ui-path }}
-        run: python3 "$GITHUB_WORKSPACE/.hiroba/workflows/scripts/release-budget.py" exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 120 -- npm test -- --reporter=json --outputFile=evidence/vitest.json
+        run: npm test -- --reporter=json --outputFile=evidence/vitest.json
       - name: Typecheck
         working-directory: consumer/${{ inputs.root }}/${{ needs.plan.outputs.ui-path }}
-        run: python3 "$GITHUB_WORKSPACE/.hiroba/workflows/scripts/release-budget.py" exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 60 -- npm run typecheck
+        run: npm run typecheck
       - name: Lint
         working-directory: consumer/${{ inputs.root }}/${{ needs.plan.outputs.ui-path }}
-        run: python3 "$GITHUB_WORKSPACE/.hiroba/workflows/scripts/release-budget.py" exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 60 -- npm run lint
+        run: npm run lint
       - name: Build canonical Module Federation remote
         working-directory: consumer/${{ inputs.root }}/${{ needs.plan.outputs.ui-path }}
-        run: python3 "$GITHUB_WORKSPACE/.hiroba/workflows/scripts/release-budget.py" exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 120 -- npm run build
+        run: npm run build
       - name: Verify complete flat OCI asset set
         run: python3 .hiroba/workflows/scripts/check-ui-bundle.py --dist "consumer/${{ inputs.root }}/${{ needs.plan.outputs.ui-path }}/dist" --output "consumer/${{ inputs.root }}/${{ needs.plan.outputs.ui-path }}/ui-bundle-manifest.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

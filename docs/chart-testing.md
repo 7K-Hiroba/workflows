@@ -55,7 +55,7 @@ PYTHON=.venv/bin/python HELM=<checksum-verified-pinned-helm> \
   tests/fixtures/non-plugin-runtime/tests/chart-lifecycle/hiroba-nonplugin-smoke/generate.sh
 ```
 
-External consumer generation also requires `--workflow-sha <full-new-R>`, recorded as `generator.workflowSha` with `external-consumer` scope. Only real `7K-Hiroba/workflows/tests/fixtures` checkouts may use `producer-test-fixture` scope and omit that otherwise self-referential containing SHA; external repositories cannot claim the exemption. The manifest records the pinned Helm/archive identity, deterministic algorithm, confined source paths, actual versions, filenames, and exact SHA-256 digests. CI preflight and the complete inventory independently verify those identities and bytes. The lane's `sourceSha` binds files to the actual reviewed checkout or PR merge tree; provenance never substitutes a generated identity for source or PR-head identity.
+Canonical generation requires `--workflow-sha <full-producer-SHA>` so the provenance identifies the reviewed generator. Real `7K-Hiroba/workflows/tests/fixtures` checkouts may use the confined `--producer-fixture` mode to avoid a self-referential containing SHA. The manifest records the pinned Helm/archive identity, deterministic algorithm, confined source paths, actual versions, filenames, and exact SHA-256 digests. CI checks those identities and bytes without committing generated changes. The lane's `sourceSha` binds files to the actual reviewed checkout or PR merge tree; provenance never substitutes a generated identity for source or PR-head identity.
 
 ## Ordered shared lifecycle
 

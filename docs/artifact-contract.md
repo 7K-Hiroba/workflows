@@ -3,20 +3,16 @@
 | Artifact | Repository | Type/layout |
 | --- | --- | --- |
 | Package | `ghcr.io/7k-hiroba/<app>/catalog/<pkg>` | `application/vnd.inari.catalog.package.v1+yaml`, root-relative ORAS directory |
-| Catalog index | `ghcr.io/7k-hiroba/<app>/catalog/index` | `application/vnd.inari.catalog.index.v1+yaml`, raw `catalog.yaml:text/yaml` layer |
 | Template | `ghcr.io/7k-hiroba/<app>/templates/<tpl>` | `application/vnd.inari.template.v1`, template/schema/uiSchema/skeleton directory |
-| Template index | `ghcr.io/7k-hiroba/<app>/templates/index` | `application/vnd.inari.template.index.v1+yaml`, raw `templates.yaml:text/yaml` |
 | Backend | `ghcr.io/7k-hiroba/<app>/extension` | OCI container manifest |
-| UI remote | `ghcr.io/7k-hiroba/<app>/extension-ui` | `application/vnd.inari.extension.ui.v1`, flat titled `remoteEntry.js` plus all chunks/assets |
+| UI remote | `ghcr.io/7k-hiroba/<app>/extension-ui` | `application/vnd.inari.extension.ui.v1`, complete built UI directory |
 | Chart | `ghcr.io/7k-hiroba/<app>/charts/<chart>` | OCI Helm chart; no classic index |
-| Smoke | `ghcr.io/7k-hiroba/<app>/smoke/<target>` | `application/vnd.inari.smoke.suite.v1+yaml`, `tests/smoke` directory |
+| Standalone smoke | `ghcr.io/7k-hiroba/<app>/smoke/<target>` | `application/vnd.inari.smoke.suite.v1+yaml`, `tests/smoke` directory |
 
-Deployable artifacts have no `latest`. Packages/templates may move `stable`/`incubating` only after verification. Indexes use immutable source-SHA plus `latest` after all entries verify; edge uses `edge`. Rehearsal uses CI-only source-SHA/prerelease tags and no stable channel.
+Every artifact uses its component SemVer as the immutable OCI tag. The release workflow never publishes or moves `latest`, stable, incubating, or edge aliases and does not publish catalog/template OCI indexes. Source `catalog.yaml` and `templates.yaml` remain generated, fail-on-diff projections; registry/catalog activation is independent.
 
-Backend images build reproducibly: every build pins `SOURCE_DATE_EPOCH` to the exact source commit timestamp (overridable only explicitly) and exports with rewritten layer timestamps, so identical source bytes yield an identical digest and a rerun of the same source satisfies the immutable-digest check instead of colliding with it. Changed source always yields a different digest and still fails closed.
+Backend images build reproducibly with `SOURCE_DATE_EPOCH` derived from the exact source commit and rewritten layer timestamps. All builders compare an existing artifact with the newly built bytes. Matching content is reused by digest; different content fails instead of replacing the tag.
 
-Signed Git Release identities default to the legacy component name (`NAME-vVERSION`, `extension-vVERSION`, or `ui-vVERSION`). New repositories may declare `releaseComponents` to use identities such as `package-NAME-vVERSION`, `template-NAME-vVERSION`, `chart-NAME-vVERSION`, and `smoke-NAME-vVERSION`. Release-please, OCI descriptors, signed evidence, repair, finalization, and runtime verification all enforce the same identity. Standalone fixture-only smoke finalizes its own Release; artifact-bound smoke shares only its target's Release.
+Release identities default to `NAME-vVERSION`, `extension-vVERSION`, or `ui-vVERSION`. Optional `releaseComponents` entries provide kind-qualified identities. Release-please metadata, OCI descriptors, and GitHub Releases use the same identity. Artifact-bound smoke is not an independent release-please package; standalone fixture-only smoke may be one.
 
-Release indexes contain exact `repository@sha256:digest`, media type, source SHA, signature/SLSA verification, and test evidence for every entry. Source `catalog.yaml`/`templates.yaml` remain generated projections and are not rewritten after tagging.
-
-Artifact-bound smoke follows its target's tag. Standalone fixture-only smoke uses a collision-free `<app>-smoke` target and its own version. Its signed evidence carries `evidenceScope: fixture`, `appEvidenceEligible: false`, and `executableProfiles: [ci]`; it cannot satisfy reviewed/official application evidence or real stage/prod verification.
+Cosign signs the exact `repository@sha256:digest`, and native SLSA provenance is attached as a registry referrer. Independent admission must verify those artifacts and its own policy; the publisher does not claim deployed readiness.

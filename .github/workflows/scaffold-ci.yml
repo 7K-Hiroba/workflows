@@ -25,7 +25,7 @@ jobs:
     with: {root: scaffold, mode: pr}
   runtime:
     uses: $/.github/workflows/test-runtime-smoke.yml
-    with: {root: scaffold, mode: local, profile: ci}
+    with: {root: scaffold}
   stack:
     uses: $/.github/workflows/test-stack.yml
     with: {root: scaffold}

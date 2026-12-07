@@ -4,7 +4,6 @@ on:
     inputs:
       root: {type: string, default: .}
       source-sha: {type: string, default: ""}
-      budget-deadline: {type: string, default: ""}
       all: {type: boolean, default: false}
     outputs:
       status: {value: "${{ jobs.result.outputs.status }}"}
@@ -71,7 +70,7 @@ jobs:
         with: {path: .hiroba-cache, key: "hiroba-package-${{ steps.tools-key.outputs.key }}"}
       - id: tools
         run: .hiroba/workflows/scripts/install-ci-tools.sh kind helm kubectl crane
-      - run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 300 -- .hiroba/workflows/scripts/test-packages.sh --root "consumer/${{ inputs.root }}" --type kro-rgd --package "${{ matrix.package.name }}" --package-path "${{ matrix.package.path }}"
+      - run: .hiroba/workflows/scripts/test-packages.sh --root "consumer/${{ inputs.root }}" --type kro-rgd --package "${{ matrix.package.name }}" --package-path "${{ matrix.package.path }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with: {name: "kro-diagnostics-${{ matrix.package.name }}", path: "${{ needs.plan.outputs.consumer-root }}/diagnostics", if-no-files-found: ignore}
@@ -94,7 +93,7 @@ jobs:
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with: {path: .hiroba-cache, key: "hiroba-policy-${{ steps.tools-key.outputs.key }}"}
       - run: .hiroba/workflows/scripts/install-ci-tools.sh kind kubectl
-      - run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 300 -- .hiroba/workflows/scripts/test-packages.sh --root "consumer/${{ inputs.root }}" --type policy-pack --package "${{ matrix.package.name }}" --package-path "${{ matrix.package.path }}"
+      - run: .hiroba/workflows/scripts/test-packages.sh --root "consumer/${{ inputs.root }}" --type policy-pack --package "${{ matrix.package.name }}" --package-path "${{ matrix.package.path }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with: {name: "policy-diagnostics-${{ matrix.package.name }}", path: "${{ needs.plan.outputs.consumer-root }}/diagnostics", if-no-files-found: ignore}
@@ -110,7 +109,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
-      - run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 300 -- .hiroba/workflows/scripts/test-packages.sh --root "consumer/${{ inputs.root }}" --type platform-app --package "${{ matrix.package.name }}" --package-path "${{ matrix.package.path }}"
+      - run: .hiroba/workflows/scripts/test-packages.sh --root "consumer/${{ inputs.root }}" --type platform-app --package "${{ matrix.package.name }}" --package-path "${{ matrix.package.path }}"
   manifests:
     if: needs.plan.outputs.manifests != '[]'
     needs: [plan]
@@ -122,7 +121,7 @@ jobs:
         with: {path: consumer, ref: "${{ inputs.source-sha }}"}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", path: .hiroba/workflows}
-      - run: python3 .hiroba/workflows/scripts/release-budget.py exec --deadline "${{ inputs.budget-deadline }}" --reservation-seconds 300 -- .hiroba/workflows/scripts/test-packages.sh --root "consumer/${{ inputs.root }}" --type manifests --package "${{ matrix.package.name }}" --package-path "${{ matrix.package.path }}"
+      - run: .hiroba/workflows/scripts/test-packages.sh --root "consumer/${{ inputs.root }}" --type manifests --package "${{ matrix.package.name }}" --package-path "${{ matrix.package.path }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with: {name: "manifests-diagnostics-${{ matrix.package.name }}", path: '${{ needs.plan.outputs.consumer-root }}/diagnostics', if-no-files-found: ignore}

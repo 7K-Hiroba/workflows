@@ -381,7 +381,7 @@ jobs:
           echo "status=$status" >> "$GITHUB_OUTPUT"
           [[ "$status" == success ]] || exit 1
   finalize:
-    if: inputs.edge == false && inputs.rehearsal == false && inputs.repair_tag == '' && needs.channels.outputs.status == 'success' && needs.plan.outputs.count != '0'
+    if: always() && inputs.edge == false && inputs.rehearsal == false && inputs.repair_tag == '' && needs.channels.result == 'success' && needs.channels.outputs.status == 'success' && needs.plan.outputs.count != '0'
     needs: [plan, indexes, channels]
     runs-on: ubuntu-latest
     timeout-minutes: 20

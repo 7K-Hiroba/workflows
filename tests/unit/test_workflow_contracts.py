@@ -600,6 +600,16 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(login["env"]["TOKEN"], "${{ secrets.GITHUB_TOKEN }}")
         self.assertIn("--password-stdin", login["run"])
 
+    def test_finalizer_uses_go_version_required_by_gitsign(self) -> None:
+        release = yaml.safe_load((WORKFLOWS / "release.yml").read_text())
+        steps = release["jobs"]["finalize"]["steps"]
+        setups = [(index, step) for index, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/setup-go@")]
+        self.assertEqual(len(setups), 1)
+        setup_index, setup = setups[0]
+        self.assertEqual(setup["with"]["go-version"], "1.27.0")
+        install_index = next(index for index, step in enumerate(steps) if "go install github.com/sigstore/gitsign@v0.18.0" in step.get("run", ""))
+        self.assertLess(setup_index, install_index)
+
     def test_publish_rehearsal_permission_chain_is_complete_and_scoped(self) -> None:
         approved = {"contents": "write", "actions": "read", "packages": "write", "id-token": "write", "attestations": "write", "artifact-metadata": "write"}
         access_level = {"none": 0, "read": 1, "write": 2}

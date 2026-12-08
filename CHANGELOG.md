@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.0.1](https://github.com/7K-Hiroba/workflows/compare/v4.0.0...v4.0.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** update reviewed non-major dependencies ([72f3042](https://github.com/7K-Hiroba/workflows/commit/72f3042a83e29636923a0bb55fb6a38262158883))
+* **deps:** update reviewed non-major dependencies ([19cb436](https://github.com/7K-Hiroba/workflows/commit/19cb4361918125ce6abba45419df01b5375f51f4))
+
 ## [4.0.0](https://github.com/7K-Hiroba/workflows/compare/v3.0.0...v4.0.0) (2026-12-07)
 
 

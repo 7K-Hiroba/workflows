@@ -587,6 +587,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("needs.indexes.outputs.status == 'success'", channels["if"])
         self.assertIn("channels", release["jobs"]["finalize"]["needs"])
         self.assertIn("needs.channels.outputs.status == 'success'", release["jobs"]["finalize"]["if"])
+        self.assertTrue(release["jobs"]["finalize"]["if"].startswith("always() &&"))
+        self.assertIn("needs.channels.result == 'success'", release["jobs"]["finalize"]["if"])
         self.assertIn("channels", release["jobs"]["edge-release"]["needs"])
         self.assertIn("needs.channels.outputs.status == 'success'", release["jobs"]["edge-release"]["if"])
         steps = channels["steps"]

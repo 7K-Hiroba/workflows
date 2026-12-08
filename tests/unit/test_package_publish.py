@@ -106,6 +106,12 @@ esac
         result = self.run_publish("--tag", "latest")
         self.assertNotEqual(result.returncode, 0)
 
+    def test_latest_channel_is_rejected_for_deployable_package(self) -> None:
+        result = self.run_publish("--channel", "latest")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "artifact.json").exists())
+        self.assertNotIn("oras push", self.log.read_text() if self.log.exists() else "")
+
     def test_index_file_uses_raw_yaml_layer(self) -> None:
         source = self.root / "index"
         source.mkdir()
@@ -114,10 +120,11 @@ esac
         result = subprocess.run([
             "bash", str(SCRIPT), "--source", str(source), "--file", "catalog.yaml", "--repository", "ghcr.io/7k-hiroba/app/catalog/index",
             "--tag", "a" * 40, "--artifact-type", "application/vnd.inari.catalog.index.v1+yaml", "--source-sha", "a" * 40,
-            "--output", str(self.root / "index.json"),
+            "--channel", "latest", "--output", str(self.root / "index.json"),
         ], env=self.env, text=True, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("catalog.yaml:text/yaml", self.log.read_text())
+        self.assertEqual(json.loads((self.root / "index.json").read_text())["channel"], "latest")
 
 
 if __name__ == "__main__":

@@ -24,7 +24,12 @@ done
 [[ -d "$SOURCE" && -n "$REPOSITORY" && -n "$TAG" && -n "$MEDIA_TYPE" && -n "$OUTPUT" ]] || { echo "source, repository, tag, artifact-type, and output are required" >&2; exit 2; }
 [[ "$TAG" != latest && "$TAG" != main && "$TAG" != stable && "$TAG" != incubating ]] || { echo "mutable or channel tag is not a version/source tag: $TAG" >&2; exit 2; }
 [[ "$TAG" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ || "$TAG" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "tag must be SemVer, prerelease edge version, or full source SHA" >&2; exit 2; }
-[[ -z "$CHANNEL" || "$CHANNEL" == stable || "$CHANNEL" == incubating || "$CHANNEL" == edge ]] || { echo "invalid channel" >&2; exit 2; }
+if [[ -n "$CHANNEL" && "$CHANNEL" != stable && "$CHANNEL" != incubating && "$CHANNEL" != edge ]]; then
+  if [[ "$CHANNEL" != latest || ( "$MEDIA_TYPE" != application/vnd.inari.catalog.index.v1+yaml && "$MEDIA_TYPE" != application/vnd.inari.template.index.v1+yaml ) ]]; then
+    echo "invalid channel" >&2
+    exit 2
+  fi
+fi
 [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "source SHA must be full 40 characters" >&2; exit 2; }
 if [[ -n "$FILE" ]]; then
   [[ "$FILE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -f "$SOURCE/$FILE" ]] || { echo "invalid --file" >&2; exit 2; }

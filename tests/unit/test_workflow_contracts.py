@@ -589,6 +589,14 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("needs.channels.outputs.status == 'success'", release["jobs"]["finalize"]["if"])
         self.assertIn("channels", release["jobs"]["edge-release"]["needs"])
         self.assertIn("needs.channels.outputs.status == 'success'", release["jobs"]["edge-release"]["if"])
+        steps = channels["steps"]
+        move_index = next(index for index, step in enumerate(steps) if step.get("id") == "move")
+        logins = [(index, step) for index, step in enumerate(steps) if "oras login ghcr.io" in step.get("run", "")]
+        self.assertEqual(len(logins), 1)
+        login_index, login = logins[0]
+        self.assertLess(login_index, move_index)
+        self.assertEqual(login["env"]["TOKEN"], "${{ secrets.GITHUB_TOKEN }}")
+        self.assertIn("--password-stdin", login["run"])
 
     def test_publish_rehearsal_permission_chain_is_complete_and_scoped(self) -> None:
         approved = {"contents": "write", "actions": "read", "packages": "write", "id-token": "write", "attestations": "write", "artifact-metadata": "write"}

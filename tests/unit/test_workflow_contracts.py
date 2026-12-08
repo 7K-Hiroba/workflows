@@ -96,7 +96,7 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertNotIn("pull_request_target:", text)
                 self.assertNotIn("secrets: inherit", text)
 
-    def test_publisher_verification_uses_exact_workflow_ref_san(self) -> None:
+    def test_publisher_verification_uses_exact_workflow_sha_san(self) -> None:
         expected_jobs = {
             "release-oci.yml": ("publish",),
             "release-extension.yml": ("backend", "ui"),
@@ -111,16 +111,17 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertEqual(len(steps), 1)
                     env = steps[0]["env"]
                     escaped_name = workflow_name.replace(".", "\\.")
-                    expected = f"^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/{escaped_name}@${{{{ github.ref }}}}$"
+                    expected = f"^https://github\\.com/7K-Hiroba/workflows/\\.github/workflows/{escaped_name}@${{{{ job.workflow_sha }}}}$"
                     self.assertEqual(env["EXPECTED_PUBLISHER"], expected)
                     self.assertEqual(env["WORKFLOW_SHA"], "${{ job.workflow_sha }}")
                     self.assertTrue(env["SOURCE_SHA"])
-                    pattern = env["EXPECTED_PUBLISHER"].replace("${{ github.ref }}", "refs/heads/main")
-                    identity = f"https://github.com/7K-Hiroba/workflows/.github/workflows/{workflow_name}@refs/heads/main"
+                    sha = "5402252160db6fa514fb3e49f99ac26ea87d9ce9"
+                    pattern = env["EXPECTED_PUBLISHER"].replace("${{ job.workflow_sha }}", sha)
+                    identity = f"https://github.com/7K-Hiroba/workflows/.github/workflows/{workflow_name}@{sha}"
                     self.assertIsNotNone(re.fullmatch(pattern, identity))
                     self.assertNotIn(".*", pattern)
-                    for different_ref in ("refs/heads/main-next", "refs/heads/feature", "refs/tags/main", "a" * 40):
-                        self.assertIsNone(re.fullmatch(pattern, identity.replace("refs/heads/main", different_ref)))
+                    for different_ref in ("refs/heads/main", "main", sha[:12], "a" * 40, "refs/tags/v2.1.2"):
+                        self.assertIsNone(re.fullmatch(pattern, identity.replace(sha, different_ref)))
 
     def test_every_release_verification_step_receives_github_token(self) -> None:
         expected = {
@@ -144,7 +145,8 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertEqual(env.get("GH_TOKEN"), "${{ github.token }}")
                 for field in ("SOURCE_SHA", "WORKFLOW_SHA", "ARTIFACT_DIGEST", "REQUIRED_LANES", "VERIFICATION_RECEIPT"):
                     self.assertTrue(env.get(field), field)
-                self.assertIn("${{ github.ref }}", env["EXPECTED_PUBLISHER"])
+                self.assertIn("${{ job.workflow_sha }}", env["EXPECTED_PUBLISHER"])
+                self.assertNotIn("${{ github.ref }}", env["EXPECTED_PUBLISHER"])
 
     def test_forbidden_dependencies_and_distribution_are_absent(self) -> None:
         for path in WORKFLOWS.glob("*.yml"):

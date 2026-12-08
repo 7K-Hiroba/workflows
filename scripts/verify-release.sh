@@ -9,7 +9,8 @@ trap 'rm -rf "$WORK"' EXIT
 cosign verify "$ARTIFACT_REF" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp "$EXPECTED_PUBLISHER" >/dev/null
-gh attestation verify "oci://$ARTIFACT_REF" --repo "$SOURCE_REPOSITORY" --format json > "$WORK/provenance.json"
+gh attestation verify "oci://$ARTIFACT_REF" --repo "$SOURCE_REPOSITORY" \
+  --signer-repo 7K-Hiroba/workflows --signer-digest "$WORKFLOW_SHA" --format json > "$WORK/provenance.json"
 grep -q 'https://slsa.dev/provenance/v1' "$WORK/provenance.json" || { echo "SLSA v1 provenance missing" >&2; exit 1; }
 cosign verify-attestation "$ARTIFACT_REF" --type https://inari.dev/attestations/test-evidence/v1 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \

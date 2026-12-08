@@ -68,6 +68,9 @@ case "$1" in
   digest)
     if [[ -f "$STATE" ]]; then cat "$STATE"; else exit 1; fi
     ;;
+  config)
+    if [[ -n "${FAKE_EXISTING_CREATED:-}" ]]; then printf '{"created":"%s"}\n' "$FAKE_EXISTING_CREATED"; else exit 1; fi
+    ;;
   push)
     layout=$2
     [[ -d "$layout" ]] || { echo "crane push source is not an OCI layout directory: $layout" >&2; exit 1; }
@@ -101,6 +104,7 @@ esac
             "EXPECTED_DIGEST": DIGEST,
             "PUSH_CAPTURE": str(self.pushed),
             "FAKE_EPOCH": "1700000000",
+            "FAKE_EXISTING_CREATED": "2023-11-14T22:13:20Z",
         }
         self.env.pop("SOURCE_DATE_EPOCH", None)
 
@@ -149,6 +153,27 @@ esac
         calls = self.log.read_text()
         self.assertIn("docker buildx build", calls)
         self.assertNotIn("crane push", calls)
+
+    def test_existing_image_timestamp_is_used_for_exact_rerun_comparison(self) -> None:
+        self.state.write_text(DIGEST)
+        self.env["FAKE_EXISTING_CREATED"] = "2023-11-14T22:13:19Z"
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.log.read_text()
+        build = next(line for line in calls.splitlines() if line.startswith("docker buildx build "))
+        self.assertIn("--build-arg SOURCE_DATE_EPOCH=1699999999", build)
+        self.assertIn(f"crane config ghcr.io/7k-hiroba/app/extension@{DIGEST}", calls)
+        self.assertNotIn("git ", calls)
+
+    def test_existing_image_without_valid_timestamp_fails_before_build(self) -> None:
+        self.state.write_text(DIGEST)
+        self.env.pop("FAKE_EXISTING_CREATED")
+        result = self.publish()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("SOURCE_DATE_EPOCH", result.stdout + result.stderr)
+        calls = self.log.read_text()
+        self.assertNotIn("docker buildx build", calls)
+        self.assertFalse((self.root / "artifact.json").exists())
 
     def test_tampered_existing_image_fails_before_push_or_attestation(self) -> None:
         self.state.write_text(OTHER)

@@ -88,6 +88,16 @@ class SignAndVerifyTests(unittest.TestCase):
         result = subprocess.run(["bash", str(ROOT / "scripts/verify-release.sh")], env=verify_env, text=True, capture_output=True, check=False)
         self.assertNotEqual(result.returncode, 0)
 
+    def test_verify_binds_slsa_to_exact_reusable_signer(self) -> None:
+        self.assertEqual(subprocess.run(["bash", str(ROOT / "scripts/sign-and-attest.sh")], env=self.env, text=True, capture_output=True, check=False).returncode, 0)
+        self.predicate_doc.write_text((self.root / "built.json").read_text())
+        verify_env = {**self.env, "EXPECTED_PUBLISHER": "https://github.com/7K-Hiroba/workflows/.github/workflows/release-oci.yml@"}
+        result = subprocess.run(["bash", str(ROOT / "scripts/verify-release.sh")], env=verify_env, text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.log.read_text().splitlines()
+        expected = f"gh attestation verify oci://{REF} --repo 7K-Hiroba/workflows-scaffold --signer-repo 7K-Hiroba/workflows --signer-digest {WORKFLOW} --format json"
+        self.assertIn(expected, calls)
+
     def test_double_v_predicate_blocks_verification_receipt(self) -> None:
         self.assertEqual(subprocess.run(["bash", str(ROOT / "scripts/sign-and-attest.sh")], env=self.env, text=True, capture_output=True, check=False).returncode, 0)
         predicate = json.loads((self.root / "built.json").read_text())

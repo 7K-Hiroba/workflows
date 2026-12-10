@@ -1,4 +1,4 @@
-FROM golang:1.27.4-bookworm@sha256:8c4f7ee39e95f12739404475e5be21f2be462ddeb4470eb0f88f5edbd330a375 AS build
+FROM golang:1.27.5-bookworm@sha256:98a349c745bacbe5a9d82c4bdf1547eae9ce476a7e40a950b9b3fde86dc958f4 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
